@@ -1,4 +1,4 @@
-"""One explicit CLI for read analysis, publication, comparison and MCP."""
+"""One explicit CLI for read analysis, publication, retrieval and MCP."""
 
 from __future__ import annotations
 
@@ -10,7 +10,16 @@ from typing import Any
 import structlog
 
 from repogpt.application.extensions import UnsupportedExtensionsError
-from repogpt.application.retrieval import validate_top_k
+from repogpt.application.retrieval import (
+    DEFAULT_QUERY_CONTEXT_CHARS,
+    FLAT_PROFILE,
+    QUERY_LANGUAGES,
+    QUERY_PROFILES,
+    QUERY_TESTS,
+    QUERY_UNIT_TYPES,
+    QUERY_VIEWS,
+    validate_top_k,
+)
 from repogpt.domain.errors import (
     ArtifactConsistencyError,
     ArtifactPublicationError,
@@ -29,8 +38,11 @@ from repogpt.stdio import silence_failed_stdout
 
 
 def _non_negative_int(value: str) -> int:
-    number = int(value)
-    validate_top_k(number)
+    try:
+        number = int(value)
+        validate_top_k(number)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an integer >= 0") from exc
     return number
 
 
@@ -61,6 +73,23 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("artifact_path")
     compare.add_argument("query")
     compare.add_argument("--top-k", type=_non_negative_int, default=3)
+    query = commands.add_parser("query", allow_abbrev=False)
+    query.add_argument("artifact_path")
+    query.add_argument("query")
+    query.add_argument("--top-k", type=_non_negative_int, default=3)
+    query.add_argument("--path", dest="paths", action="append", help="Repeatable path glob")
+    query.add_argument("--unit-type", dest="unit_types", action="append", choices=QUERY_UNIT_TYPES)
+    query.add_argument("--symbol", dest="symbols", action="append", help="Exact symbol or name")
+    query.add_argument("--language", dest="languages", action="append", choices=QUERY_LANGUAGES)
+    query.add_argument("--tests", choices=QUERY_TESTS, default="all")
+    query.add_argument("--profile", choices=QUERY_PROFILES, default=FLAT_PROFILE)
+    query.add_argument("--view", choices=QUERY_VIEWS, default="context")
+    query.add_argument(
+        "--max-context-chars",
+        type=_non_negative_int,
+        default=DEFAULT_QUERY_CONTEXT_CHARS,
+        help="Maximum assembled context characters (default: %(default)s)",
+    )
     commands.add_parser("mcp", allow_abbrev=False)
     return parser
 
@@ -91,6 +120,20 @@ def main() -> int:
     try:
         if args.command == "compare":
             outcome = operations.compare(args.artifact_path, args.query, args.top_k)
+        elif args.command == "query":
+            outcome = operations.query(
+                args.artifact_path,
+                args.query,
+                top_k=args.top_k,
+                paths=args.paths,
+                unit_types=args.unit_types,
+                symbols=args.symbols,
+                languages=args.languages,
+                tests=args.tests,
+                profile=args.profile,
+                view=args.view,
+                max_context_chars=args.max_context_chars,
+            )
         else:
             options: dict[str, Any] = {
                 "repo_path": args.repo_path,

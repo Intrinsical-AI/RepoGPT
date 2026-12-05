@@ -4,7 +4,7 @@ RepoGPT turns a source tree into deterministic structural artifacts for humans, 
 
 Primary public interfaces today:
 
-- CLI: `repogpt analyze|export|compare|mcp`
+- CLI: `repogpt analyze|export|query|compare|mcp`
 - MCP stdio server: `repogpt mcp`
 
 Runtime pipeline:
@@ -24,11 +24,11 @@ Key properties:
 - Deterministic collection, origin-based internal node IDs, and semantic code-unit IDs
 - Structured logs on STDERR, artifact data on STDOUT or file output
 - Explicit partial-failure reporting with clean exit codes
-- Retrieval profile helpers for `flat_rag_v3` and `structured_rag_v3`, with deduplicated model context
+- Direct filtered retrieval queries under a rendered-context budget, using the `flat_rag_v3` and `structured_rag_v3` profiles
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for contract and architecture details, and [ROADMAP.md](ROADMAP.md) for future work only.
 
-This source tree is **RepoGPT 0.13.0**. The CLI has four explicit commands and one executable, with no aliases. AST v3 and code-units v6 artifact contracts are retained. The retrieval loader accepts code-units v6 only.
+This source tree is **RepoGPT 0.14.0**. The CLI has five explicit commands and one executable, with no aliases. AST v3 and code-units v6 artifact contracts are retained. The retrieval loader accepts code-units v6 only.
 
 ## Installation
 
@@ -58,6 +58,9 @@ uv run repogpt export path-to-project/ --projection code-units --stdout
 
 # request a complete replacement artifact with a portable repository identity
 uv run repogpt export path-to-project/ --projection code-units --repo-key my-project --include-tests --replace-scope --output code_units.json
+
+# retrieve bounded source context from matching units
+uv run repogpt query code_units.json "helper" --path 'src/**' --tests exclude --top-k 5
 
 # compare the two built-in retrieval profiles over a code-units artifact
 uv run repogpt compare code_units.json "helper"
@@ -98,7 +101,7 @@ Notes:
 | `0` | All collected files parsed successfully, or the STDOUT consumer closed its pipe early. |
 | `1` | `--fail-fast` stopped the run after the first parse error. |
 | `2` | Invalid arguments (no artifact), or per-file parse/decode failures with an emitted artifact. |
-| `3` | Invalid repository, collection/read/write failure, refused scope replacement, or internal consistency failure. |
+| `3` | Invalid repository or retrieval artifact, collection/read/write failure, refused scope replacement, or internal consistency failure. |
 
 Parse/decode failures normally emit an artifact and return `2`, or `1` with `--fail-fast`. An explicit replacement request takes precedence: incomplete results return `3` without emitting an artifact. Collection and input-read failures also return `3` before any output. File output is written to a temporary file in the destination directory, flushed and synchronized with `fsync`, then atomically replaced; a failed write preserves the prior artifact. Existing file permissions are retained, while new files follow the process umask.
 
@@ -254,12 +257,13 @@ Library and ordinary CLI imports do not load the SDK.
 | Tool | Required arguments | Optional arguments |
 | --- | --- | --- |
 | `repogpt_analyze` | `repo_path` | `projection` (`ast` default or `code-units`), `response_mode` (`summary` default or `inline`), `include_tests`, `extensions`, `fail_fast`, `repo_key`, `flatten` |
+| `repogpt_query` | `artifact_path`, `query` | `top_k`, `paths`, `unit_types`, `symbols`, `languages`, `tests`, `profile`, `view`, `max_context_chars` |
 | `repogpt_compare_profiles` | `artifact_path`, `query` | integer `top_k` (default `3`, minimum `0`) |
 | `repogpt_export` | `repo_path`, `output_path` | analysis options except `response_mode`; `format` (`json` default or AST-only `ndjson`), `replace_scope` (default `false`) |
 
 `extensions` is an array such as `["py", "md"]`, normalized like CLI
 `--extensions`; an empty array collects no files. `repo_key` applies only to
-code-units. AST `flatten` defaults to `node` (or `file`). Analysis and comparison
+code-units. AST `flatten` defaults to `node` (or `file`). Analysis, query and comparison
 are read-only. Export is destructive because it can atomically replace an
 existing regular artifact file. Analysis never accepts a destination.
 
@@ -268,7 +272,7 @@ Analysis returns `projection`, `schema_version`, `complete`, native `stats`,
 bounded to 64 KiB with explicit truncation metadata; native artifacts retain
 all failures. Inline mode adds the complete native `artifact`. Export returns the
 same summary plus `output_path`, `format`, `size_bytes`, and `sha256`; the exact
-artifact bytes match CLI output. Comparison retains the native profile result.
+artifact bytes match CLI output. Query and comparison retain their native results.
 All tools advertise strict input/output schemas and effect annotations. Every
 result includes structured content and identical compact JSON text.
 
@@ -326,9 +330,58 @@ model_context = structured["context"]["text"]
 
 Use `context.text` from either helper when constructing a model prompt. It merges overlapping physical lines within the same `(scope, snapshot_id, source_id, path, metadata.file.sha256)` group; different provenance stays separate. Module `content_ranges` place residual text at its original source coordinates. Conflicting text for the same source line is rejected. Segments record inclusive source intervals, contributing external IDs, and character offsets into the rendered text. Raw `items` and exported content are unchanged, including nested class/method and heading/subheading spans.
 
-`context_characters` includes the rendered source headers and separators. `estimated_tokens` is `ceil(len(context.text) / 4)`, a rough character-based estimate. MCP and `repogpt compare` return comparison summaries, not the complete context text. These helpers do not modify downstream RAG prompt builders; callers supply the selected context explicitly.
+`context_characters` includes the rendered source headers and separators. `estimated_tokens` is `ceil(len(context.text) / 4)`, a rough character-based estimate. `repogpt compare` and `repogpt_compare_profiles` return comparison summaries. These helpers do not modify downstream RAG prompt builders; callers supply the selected context explicitly.
 
 `--top-k` accepts integers greater than or equal to zero; zero and queries without matches produce empty bundles. Ranking ignores empty structural modules, uses exact symbols only when present, and breaks score ties by shorter qualified name and then ascending external ID. The CLI and MCP comparison share one loader that requires a code-units v6 envelope, validates retrieval fields, and rejects malformed entries and duplicate `external_id` values. Context assembly additionally checks selected documents' provenance, physical spans, and residual ranges. Comparison ranks once and shares seeds across profiles; it is not a production relevance evaluation.
+
+### Direct retrieval queries
+
+`repogpt query ARTIFACT QUERY` and the read-only MCP tool `repogpt_query`
+retrieve from an existing code-units v6 artifact without rereading the source
+repository. Query output is JSON.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--top-k N` | `3` | Number of ranked seed candidates to consider. |
+| `--path GLOB` | all paths | Match case-sensitive POSIX repository-relative paths. Wildcards can cross / separators. |
+| `--unit-type TYPE` | all types | Match `module`, `class`, `function`, `method`, `heading` or `code_block`. |
+| `--symbol NAME` | all symbols | Exact case-sensitive match against the symbol or qualified name. |
+| `--language {py,md}` | both | Match the artifact document's language. |
+| `--tests {all,only,exclude}` | `all` | Apply the same path classification as collection. |
+| `--profile {flat_rag_v3,structured_rag_v3}` | `flat_rag_v3` | Select seeds alone or allow immediate container expansion. |
+| `--view {metadata,snippets,context}` | `context` | Return selection metadata, source snippets or assembled text with provenance. |
+| `--max-context-chars N` | `12000` | Maximum rendered context characters, including headers and separators. |
+
+Repeat a path, unit type, symbol or language flag to accept any of its values.
+Different filters are combined with AND. The MCP equivalents `paths`,
+`unit_types`, `symbols` and `languages` are arrays. A structured query may
+include a container with a different symbol or unit type from its seed. Path,
+language and test filters also constrain containers.
+
+The operation considers the first `top_k` ranked seeds in order, fitting
+whole units into the context budget before considering their immediate
+containers. A unit that does not fit is reported as omitted; other candidates
+are still considered. Deduplication is applied before measuring the rendered
+context. No source content is cut or synthesized. Both numeric limits accept
+zero. The budget is measured in Unicode characters; `estimated_tokens`
+remains a rough character-based estimate. The MCP response-size limit also
+applies to the complete result envelope, including metadata.
+
+Every view contains ordered `matches` with a seed or container role and an
+`included` flag, source coordinates, snapshot and file provenance, included seed and expansion
+counts, budget omission evidence, and context size metrics. `metadata` omits
+source content. `snippets` adds exact, deduplicated source segments with
+their text; offsets refer to the canonical assembled context. `context`
+adds the canonical `context.text` and its provenance `context.segments`.
+
+Python callers can use the same operation:
+
+```python
+from repogpt.application.retrieval import query_documents
+
+result = query_documents(documents, query_text="helper", paths=["src/**"],
+                         tests="exclude", max_context_chars=12000)
+```
 
 ## Developer benchmark scripts
 

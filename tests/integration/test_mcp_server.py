@@ -26,6 +26,7 @@ from repogpt.mcp_server import (
     SDKDiagnosticFilter,
     create_server,
 )
+from repogpt.runtime import build_repository_operations
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPO_ROOT / "tests" / "fixtures" / "cli_repo"
@@ -230,6 +231,169 @@ def test_comparison_native_parity(tmp_path: Path) -> None:
     assert _payload(result) == compare_profiles(
         load_documents(output), query_text="sample", top_k=2
     )
+
+
+@pytest.fixture
+def query_artifact(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "app.py").write_text(
+        "class Demo:\n    def helper(self):\n        return 'needle'\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def helper():\n    return 'fixture'\n", encoding="utf-8"
+    )
+    output = tmp_path / "units.json"
+    result = build_repository_operations().export(
+        str(repo), str(output), projection="code-units", include_tests=True, repo_key="query-test"
+    )
+    assert not result.is_error
+    return output
+
+
+def _query_cli(artifact: Path | str, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "repogpt.app.cli", "query", str(artifact), "helper", *options],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("view", ["metadata", "snippets", "context"])
+@pytest.mark.parametrize("transport", ["cli", "mcp"])
+def test_query_transport_and_application_parity(
+    query_artifact: Path, view: str, transport: str
+) -> None:
+    before = query_artifact.read_bytes()
+    arguments: dict[str, Any] = {
+        "artifact_path": str(query_artifact),
+        "query": "helper",
+        "paths": ["missing/**", "src/**"],
+        "unit_types": ["method"],
+        "symbols": ["helper"],
+        "languages": ["py"],
+        "tests": "exclude",
+        "profile": "structured_rag_v3",
+        "view": view,
+        "max_context_chars": 12000,
+    }
+    expected = build_repository_operations().query(**arguments).payload
+    if transport == "mcp":
+        result = _call("repogpt_query", arguments)
+        assert not result.isError
+        assert _payload(result) == expected
+        annotations = TOOLS["repogpt_query"].tool.annotations
+        assert annotations is not None and annotations.readOnlyHint is True
+    else:
+        cli = _query_cli(
+            query_artifact,
+            "--path",
+            "missing/**",
+            "--path",
+            "src/**",
+            "--unit-type",
+            "method",
+            "--symbol",
+            "helper",
+            "--language",
+            "py",
+            "--tests",
+            "exclude",
+            "--profile",
+            "structured_rag_v3",
+            "--view",
+            view,
+            "--max-context-chars",
+            "12000",
+        )
+        assert cli.returncode == 0, cli.stderr
+        assert json.loads(cli.stdout) == expected
+    assert expected["seed_count"] == expected["expanded_count"] == 1
+    assert {match["path"] for match in expected["matches"]} == {"src/app.py"}
+    assert [match["role"] for match in expected["matches"]] == ["seed", "container"]
+    documents = {doc["external_id"]: doc for doc in json.loads(before)["documents"]}
+    for match in expected["matches"]:
+        source = documents[match["external_id"]]
+        assert match["scope"] == source["scope"]
+        assert match["snapshot_id"] == source["snapshot_id"]
+        assert match["file_sha256"] == source["metadata"]["file"]["sha256"]
+    assert expected["context_characters"] <= expected["max_context_chars"]
+    assert ("context" in expected) == (view == "context")
+    assert ("snippets" in expected) == (view == "snippets")
+    assert query_artifact.read_bytes() == before
+
+
+@pytest.mark.parametrize("transport", ["cli", "mcp"])
+def test_query_zero_budget(query_artifact: Path, transport: str) -> None:
+    arguments = {"artifact_path": str(query_artifact), "query": "helper", "unit_types": ["method"]}
+    if transport == "mcp":
+        response = _call("repogpt_query", {**arguments, "max_context_chars": 0})
+        assert not response.isError
+        empty = _payload(response)
+    else:
+        cli = _query_cli(query_artifact, "--unit-type", "method", "--max-context-chars", "0")
+        assert cli.returncode == 0
+        empty = json.loads(cli.stdout)
+    assert empty["context"] == {"text": "", "segments": []}
+    assert empty["context_characters"] == empty["seed_count"] == 0
+    assert empty["budget_exhausted"] and empty["budget_omitted_count"] == 1
+
+
+def test_mcp_query_transport_bound(query_artifact: Path) -> None:
+    arguments = {"artifact_path": str(query_artifact), "query": "helper", "unit_types": ["method"]}
+    with patch("repogpt.mcp_server.MAX_RESPONSE_BYTES", 512):
+        result = _call("repogpt_query", arguments)
+    assert result.isError and _payload(result)["error"]["code"] == "response_too_large"
+    assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")) <= 512
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"artifact_path": " "},
+        {"max_context_chars": -1},
+        {"max_context_chars": 1.0},
+        {"top_k": True},
+        {"paths": "src/**"},
+        {"symbols": [" "]},
+        {"unit_types": ["missing"]},
+        {"languages": ["js"]},
+        {"tests": "none"},
+        {"profile": "unknown"},
+        {"view": "unknown"},
+        {"unexpected": 1},
+    ],
+)
+def test_query_invalid_arguments_are_protocol_errors(arguments: dict[str, Any]) -> None:
+    with pytest.raises(McpError) as exc:
+        _call("repogpt_query", {"artifact_path": "missing.json", "query": "x", **arguments})
+    assert exc.value.error.code == -32602
+
+
+@pytest.mark.parametrize(
+    "options",
+    [["--max-context-chars", "-1"], ["--path", " "], ["--unit-type", "unknown"], ["--view", "x"]],
+)
+def test_query_invalid_cli_arguments_are_rejected_before_read(options: list[str]) -> None:
+    cli = _query_cli("missing.json", *options)
+    assert cli.returncode == 2 and not cli.stdout
+    assert "Traceback" not in cli.stderr
+
+
+@pytest.mark.parametrize("transport", ["cli", "mcp"])
+def test_query_malformed_artifact_is_operational_error(tmp_path: Path, transport: str) -> None:
+    path = tmp_path / "broken.json"
+    path.write_text("{broken", encoding="utf-8")
+    if transport == "mcp":
+        result = _call("repogpt_query", {"artifact_path": str(path), "query": "sample"})
+        assert result.isError and _payload(result)["error"]["code"] == "operation_failed"
+    else:
+        cli = _query_cli(path)
+        assert cli.returncode == 3 and not cli.stdout
+        assert "operation failed" in cli.stderr and "Traceback" not in cli.stderr
 
 
 @pytest.mark.parametrize("destination", ["-", "/dev/stdout", "/dev/stdin", "/dev/stderr"])

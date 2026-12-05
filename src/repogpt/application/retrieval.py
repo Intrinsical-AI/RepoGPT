@@ -3,12 +3,20 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from typing import Any
 
+from repogpt.utils.path_classification import is_test_path
 from repogpt.utils.text_processing import physical_lines
 
 FLAT_PROFILE = "flat_rag_v3"
 STRUCTURED_PROFILE = "structured_rag_v3"
+QUERY_PROFILES = (FLAT_PROFILE, STRUCTURED_PROFILE)
+QUERY_VIEWS = ("metadata", "snippets", "context")
+QUERY_UNIT_TYPES = ("module", "class", "function", "method", "heading", "code_block")
+QUERY_LANGUAGES = ("py", "md")
+QUERY_TESTS = ("all", "only", "exclude")
+DEFAULT_QUERY_CONTEXT_CHARS = 12_000
 SourceKey = tuple[str, str, str, str, str]
 
 
@@ -23,6 +31,44 @@ class _ContextSource:
 def validate_top_k(top_k: int) -> None:
     if type(top_k) is not int or top_k < 0:
         raise ValueError("top_k must be an integer >= 0")
+
+
+def validate_query_options(
+    *,
+    top_k: int = 3,
+    paths: list[str] | None = None,
+    unit_types: list[str] | None = None,
+    symbols: list[str] | None = None,
+    languages: list[str] | None = None,
+    tests: str = "all",
+    profile: str = FLAT_PROFILE,
+    view: str = "context",
+    max_context_chars: int = DEFAULT_QUERY_CONTEXT_CHARS,
+) -> None:
+    validate_top_k(top_k)
+    if type(max_context_chars) is not int or max_context_chars < 0:
+        raise ValueError("max_context_chars must be an integer >= 0")
+    for name, value, choices in (
+        ("profile", profile, QUERY_PROFILES),
+        ("view", view, QUERY_VIEWS),
+        ("tests", tests, QUERY_TESTS),
+    ):
+        if value not in choices:
+            raise ValueError(f"{name} must be one of {', '.join(choices)}")
+    for name, values, allowed_values in (
+        ("paths", paths, None),
+        ("unit_types", unit_types, QUERY_UNIT_TYPES),
+        ("symbols", symbols, None),
+        ("languages", languages, QUERY_LANGUAGES),
+    ):
+        if values is None:
+            continue
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            raise ValueError(f"{name} must be an array of non-empty strings")
+        if allowed_values is not None and any(value not in allowed_values for value in values):
+            raise ValueError(f"{name} must contain only {', '.join(allowed_values)}")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -311,3 +357,153 @@ def compare_profiles(
             for bundle in (flat, structured)
         },
     }
+
+
+def _query_documents_by_id(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    # Validate fields used for filtering and ranking even when a document has no match.
+    by_id: dict[str, dict[str, Any]] = {}
+    for document in documents:
+        if not isinstance(document, dict):
+            raise ValueError("Invalid query document: expected an object")
+        for name in ("external_id", "container_id", "path", "qualified_name"):
+            _context_text(document, name)
+        if document.get("language") not in QUERY_LANGUAGES:
+            raise ValueError("Invalid query document language")
+        if document.get("unit_type") not in QUERY_UNIT_TYPES:
+            raise ValueError("Invalid query document unit_type")
+        if "symbol" not in document or (
+            document["symbol"] is not None and not isinstance(document["symbol"], str)
+        ):
+            raise ValueError("Invalid query document symbol")
+        if not isinstance(document.get("content"), str):
+            raise ValueError("Invalid query document content")
+        external_id = document["external_id"]
+        if external_id in by_id:
+            raise ValueError(f"Duplicate query document external_id: {external_id}")
+        by_id[external_id] = document
+    return by_id
+
+
+def query_documents(
+    documents: list[dict[str, Any]],
+    *,
+    query_text: str,
+    top_k: int = 3,
+    paths: list[str] | None = None,
+    unit_types: list[str] | None = None,
+    symbols: list[str] | None = None,
+    languages: list[str] | None = None,
+    tests: str = "all",
+    profile: str = FLAT_PROFILE,
+    view: str = "context",
+    max_context_chars: int = DEFAULT_QUERY_CONTEXT_CHARS,
+) -> dict[str, Any]:
+    """Retrieve whole code units, preferring ranked seeds over their immediate containers."""
+    validate_query_options(
+        top_k=top_k,
+        paths=paths,
+        unit_types=unit_types,
+        symbols=symbols,
+        languages=languages,
+        tests=tests,
+        profile=profile,
+        view=view,
+        max_context_chars=max_context_chars,
+    )
+    if not isinstance(query_text, str):
+        raise ValueError("query_text must be a string")
+    by_id = _query_documents_by_id(documents)
+
+    def matches_source(document: dict[str, Any]) -> bool:
+        path = document["path"]
+        return (
+            (not paths or any(fnmatchcase(path, pattern) for pattern in paths))
+            and (not languages or document["language"] in languages)
+            and (tests == "all" or is_test_path(path) == (tests == "only"))
+        )
+
+    candidates = [
+        document
+        for document in documents
+        if matches_source(document)
+        and (not unit_types or document["unit_type"] in unit_types)
+        and (not symbols or document["symbol"] in symbols or document["qualified_name"] in symbols)
+    ]
+    seeds = rank_documents(candidates, query_text)[:top_k]
+    items: list[dict[str, Any]] = []
+    matches: list[dict[str, Any]] = []
+    context = _assemble_context(items)
+
+    def try_add(document: dict[str, Any], role: str) -> bool:
+        nonlocal context
+        proposed = _assemble_context([*items, document])
+        included = len(proposed["text"]) <= max_context_chars
+        scope, snapshot_id, _, _, file_sha256 = _context_source_key(document)
+        matches.append(
+            {
+                name: document[name]
+                for name in (
+                    "external_id",
+                    "source_id",
+                    "path",
+                    "language",
+                    "unit_type",
+                    "symbol",
+                    "qualified_name",
+                    "start_line",
+                    "end_line",
+                )
+            }
+            | {
+                "scope": scope,
+                "snapshot_id": snapshot_id,
+                "file_sha256": file_sha256,
+                "role": role,
+                "included": included,
+            }
+        )
+        if included:
+            items.append(document)
+            context = proposed
+        return included
+
+    accepted_seeds = [seed for seed in seeds if try_add(seed, "seed")]
+    if profile == STRUCTURED_PROFILE:
+        seen = {seed["external_id"] for seed in seeds}
+        for seed in accepted_seeds:
+            container_id = seed["container_id"]
+            container = by_id.get(container_id)
+            if container is None or not _retrievable(container):
+                continue
+            if _context_source_key(container) != _context_source_key(seed):
+                raise ValueError("Invalid query container: different source provenance")
+            if container_id in seen or not matches_source(container):
+                continue
+            seen.add(container_id)
+            try_add(container, "container")
+
+    omitted = len(matches) - len(items)
+    characters = len(context["text"])
+    result = {
+        "query_text": query_text,
+        "profile": profile,
+        "view": view,
+        "top_k": top_k,
+        "max_context_chars": max_context_chars,
+        "seed_count": len(accepted_seeds),
+        "expanded_count": len(items) - len(accepted_seeds),
+        "budget_omitted_count": omitted,
+        "budget_exhausted": omitted > 0,
+        "context_characters": characters,
+        "context_segment_count": len(context["segments"]),
+        "estimated_tokens": (characters + 3) // 4,
+        "matches": matches,
+    }
+    if view == "context":
+        result["context"] = context
+    elif view == "snippets":
+        result["snippets"] = [
+            segment | {"text": context["text"][segment["text_start"] : segment["text_end"]]}
+            for segment in context["segments"]
+        ]
+    return result

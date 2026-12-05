@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.0
+
+- Add `repogpt query`, `repogpt_query` and the Python
+  `query_documents` helper for direct retrieval from code-units v6.
+- Filter ranked seeds by repository-relative path, unit type, symbol,
+  language and test-file classification. Select seeds before optional
+  one-hop container expansion under an explicit rendered-context budget.
+- Return metadata, provenance-bearing snippets or deduplicated context with
+  selection and budget evidence. AST v3, code-units v6 and the existing
+  comparison and retrieval helper contracts remain unchanged.
+
 ## 0.13.0
 
 - **Breaking CLI change.** Use `repogpt analyze` for inspection, `repogpt export`
