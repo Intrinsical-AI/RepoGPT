@@ -425,6 +425,7 @@ class _BoundedContext:
         self.starts: dict[tuple[SourceKey, int], int] = {}
         self.ends: dict[tuple[SourceKey, int], int] = {}
         self.characters = 0
+        self.reclaimed_characters = 0
 
     def register(self, document: dict[str, Any], role: str) -> _QueryUnit:
         key = _context_source_key(document)
@@ -495,6 +496,7 @@ class _BoundedContext:
         self.ends[key, end] = start
         selected.add(number)
         self.characters += delta
+        self.reclaimed_characters += max(0, -delta)
         return True
 
     def render(self, units: list[_QueryUnit]) -> dict[str, Any]:
@@ -560,6 +562,7 @@ def _select_fragments(
     if context.try_all(units) or context.limit == 0:
         return
 
+    reclaimed_before = context.reclaimed_characters
     fragments = [_fragment_selection(unit, query_tokens) for unit in units]
     # Give each candidate one feasible anchor before spending budget on further lexical hits.
     # Nonmatching anchors are only relevant to candidates matched via metadata.
@@ -575,6 +578,15 @@ def _select_fragments(
     active = fragments
     while active:
         active = [fragment for fragment in active if fragment.advance(context, fragment.neighbors)]
+
+    # Joining two intervals can reclaim a header and separator. Give previously
+    # uncovered candidates one bounded chance to use that newly available space.
+    if context.reclaimed_characters > reclaimed_before:
+        for unit in units:
+            if not context.covered(unit):
+                fragment = _fragment_selection(unit, query_tokens)
+                if not fragment.advance(context, fragment.hits):
+                    fragment.advance(context, fragment.fallback)
 
 
 def _query_match(unit: _QueryUnit, selected: set[int]) -> dict[str, Any]:

@@ -62,6 +62,27 @@ def _assert_match_coverage(
     assert match["included_ranges"] == _ranges(*pairs)
 
 
+def test_reclaimed_interval_header_allows_previously_uncovered_seed() -> None:
+    shared = "needle\nbridge\nnonmatch\n"
+    first = _document("a", end_line=3, content=shared)
+    overlap = _document("b", start_line=3, end_line=3, content="nonmatch\n")
+    other = _document("c", path="src/other.py")
+    expected = query_documents([first, overlap, other], query_text="needle")
+    oversized = {**first, "end_line": 4, "content": shared + "x" * 10000 + "\n"}
+    result = query_documents(
+        [oversized, overlap, other],
+        query_text="needle",
+        max_context_chars=expected["context_characters"],
+    )
+    assert result["context"] == expected["context"]
+    assert result["seed_count"] == 3
+    assert result["budget_partial_count"] == 1
+    assert result["budget_omitted_count"] == 0
+    _assert_match_coverage(result["matches"][0], (1, 3), partial=True)
+    _assert_match_coverage(result["matches"][1], (3, 3))
+    _assert_match_coverage(result["matches"][2], (1, 1))
+
+
 def test_views_share_selection_and_provenance_without_copying_full_documents(
     tmp_path: Path,
 ) -> None:
