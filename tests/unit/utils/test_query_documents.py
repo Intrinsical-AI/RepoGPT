@@ -625,7 +625,7 @@ def test_zero_budget_zero_top_k_and_no_match_have_distinct_descriptors() -> None
 )
 def test_invalid_options_rejected_before_ranking(name: str, value: Any) -> None:
     args = {"query_text": "needle", name: value}
-    with patch("repogpt.application.retrieval.rank_documents") as rank:
+    with patch("repogpt.application.retrieval._rank_query_documents") as rank:
         with pytest.raises(ValueError, match=name):
             query_documents([_document("seed")], **args)
         rank.assert_not_called()

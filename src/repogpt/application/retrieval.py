@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import deque
 from collections.abc import Iterable
@@ -20,6 +21,9 @@ QUERY_LANGUAGES = ("py", "md")
 QUERY_TESTS = ("all", "only", "exclude")
 DEFAULT_QUERY_CONTEXT_CHARS = 12_000
 SourceKey = tuple[str, str, str, str, str]
+_QUERY_LEXEME = re.compile(r"\w+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_DIGIT_BOUNDARY = re.compile(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)")
 
 
 @dataclass
@@ -75,6 +79,25 @@ def validate_query_options(
 
 def _tokenize(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9_]+", text.lower()))
+
+
+def _query_tokens(text: str) -> set[str]:
+    """Keep full lexemes and add snake/camel/acronym/digit identifier components."""
+    tokens: set[str] = set()
+    for lexeme in set(_QUERY_LEXEME.findall(text)):
+        tokens.add(lexeme.casefold())
+        if lexeme.isdecimal() or (lexeme.isalpha() and (lexeme.islower() or lexeme.isupper())):
+            continue
+        for compound in lexeme.split("_"):
+            if not compound:
+                continue
+            tokens.add(compound.casefold())
+            for part in _CAMEL_BOUNDARY.split(compound):
+                folded = part.casefold()
+                tokens.add(folded)
+                if not folded.isalpha() and not folded.isdecimal():
+                    tokens.update(_DIGIT_BOUNDARY.split(folded))
+    return tokens
 
 
 def _retrievable(document: dict[str, Any]) -> bool:
@@ -299,6 +322,50 @@ def rank_documents(documents: list[dict[str, Any]], query_text: str) -> list[dic
             ),
         )
         if rank > 0
+    ]
+
+
+def _rank_query_documents(
+    documents: list[dict[str, Any]], query_text: str, query_tokens: set[str]
+) -> list[dict[str, Any]]:
+    """Rank validated query candidates without changing historical profile helpers."""
+    query_symbol = query_text.strip().casefold()
+    if not query_tokens:
+        return []
+
+    def score(document: dict[str, Any]) -> tuple[bool, float]:
+        symbol = document["symbol"] or ""
+        qualified_name = document["qualified_name"]
+        exact = query_symbol in (symbol.casefold(), qualified_name.casefold())
+        remaining = set(query_tokens)
+        points = 0.0
+        # A term earns credit only in its strongest field, not repeatedly across fields.
+        for field_text, weight in ((symbol, 8), (qualified_name, 4), (document["path"], 2)):
+            if not remaining:
+                break
+            hits = remaining & _query_tokens(field_text)
+            points += len(hits) * weight
+            remaining -= hits
+        if remaining:
+            body = _query_tokens(document["content"])
+            # Broad bodies have more opportunities for incidental overlap.
+            body_factor = 1 + math.log2(max(1.0, len(body) / 64))
+            points += len(remaining & body) / body_factor
+        return exact, points
+
+    scored = [(score(document), document) for document in documents if _retrievable(document)]
+    return [
+        document
+        for (exact, points), document in sorted(
+            scored,
+            key=lambda item: (
+                not item[0][0],
+                -item[0][1],
+                len(item[1]["qualified_name"]),
+                item[1]["external_id"],
+            ),
+        )
+        if exact or points > 0
     ]
 
 
@@ -547,7 +614,7 @@ def _fragment_selection(unit: _QueryUnit, query_tokens: set[str]) -> _FragmentSe
     nonblank = [number for number, text in unit.lines.items() if text.strip()]
     scores = []
     for number in nonblank:
-        overlap = len(query_tokens & _tokenize(unit.lines[number]))
+        overlap = len(query_tokens & _query_tokens(unit.lines[number]))
         if overlap:
             scores.append((-overlap, number))
     hits = deque(number for _, number in sorted(scores))
@@ -662,9 +729,9 @@ def query_documents(
         and (not unit_types or document["unit_type"] in unit_types)
         and (not symbols or document["symbol"] in symbols or document["qualified_name"] in symbols)
     ]
-    seeds = rank_documents(candidates, query_text)[:top_k]
+    query_tokens = _query_tokens(query_text)
+    seeds = _rank_query_documents(candidates, query_text, query_tokens)[:top_k]
     selection = _BoundedContext(max_context_chars)
-    query_tokens = _tokenize(query_text)
     seed_units = [selection.register(seed, "seed") for seed in seeds]
     _select_fragments(selection, seed_units, query_tokens)
     container_units: list[_QueryUnit] = []
