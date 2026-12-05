@@ -28,7 +28,7 @@ Key properties:
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for contract and architecture details, and [ROADMAP.md](ROADMAP.md) for future work only.
 
-This source tree is **RepoGPT 0.14.0**. The CLI has five explicit commands and one executable, with no aliases. AST v3 and code-units v6 artifact contracts are retained. The retrieval loader accepts code-units v6 only.
+This source tree is **RepoGPT 0.15.0**. The CLI has five explicit commands and one executable, with no aliases. AST v3 and code-units v6 artifact contracts are retained. The retrieval loader accepts code-units v6 only.
 
 ## Installation
 
@@ -358,21 +358,50 @@ Different filters are combined with AND. The MCP equivalents `paths`,
 include a container with a different symbol or unit type from its seed. Path,
 language and test filters also constrain containers.
 
-The operation considers the first `top_k` ranked seeds in order, fitting
-whole units into the context budget before considering their immediate
-containers. A unit that does not fit is reported as omitted; other candidates
-are still considered. Deduplication is applied before measuring the rendered
-context. No source content is cut or synthesized. Both numeric limits accept
-zero. The budget is measured in Unicode characters; `estimated_tokens`
-remains a rough character-based estimate. The MCP response-size limit also
-applies to the complete result envelope, including metadata.
+Direct queries use a deterministic lexical ranking, distinct from the
+historical comparison and bundle helpers. An exact case-folded symbol or
+qualified-name match takes priority. Full identifier lexemes and their
+snake/camel/acronym/digit components are searchable. Each original query
+lexeme contributes once, using its strongest weighted match across symbol
+(8), qualified name (4), path (2), and content (1). Partial identifier
+matches receive fractional credit; a numeric component alone does not
+match a compound query lexeme. Broad content has a length discount based
+on its unique vocabulary. Ties use shorter qualified names, then external IDs.
 
-Every view contains ordered `matches` with a seed or container role and an
-`included` flag, source coordinates, snapshot and file provenance, included seed and expansion
-counts, budget omission evidence, and context size metrics. `metadata` omits
-source content. `snippets` adds exact, deduplicated source segments with
-their text; offsets refer to the canonical assembled context. `context`
-adds the canonical `context.text` and its provenance `context.segments`.
+The operation considers the first `top_k` ranked seeds in order. It includes
+whole units if their aggregate context fits; otherwise, it first attempts
+a relevant physical-line fragment for each seed, then adds further lexical
+matches and neighboring lines in ranked rounds. Metadata-only matches use
+a nonblank source line as a fallback. Immediate containers are considered
+after the seeds. Complete candidate source spans and provenance are validated
+even when only a fragment is returned. Deduplication is applied before
+measuring the rendered context. Lines are never cut or synthesized.
+Both numeric limits accept zero.
+
+The budget is measured in Unicode characters, including canonical source
+headers and separators. `estimated_tokens` remains a rough character-based
+estimate. The MCP response-size limit also applies to the complete result
+envelope, including metadata.
+
+Every view contains ordered `matches` with a seed or container role, original
+unit coordinates, snapshot and file provenance, and explicit selection:
+
+- `included`: at least one physical line of the unit is present in the context.
+- `partial`: the context contains some, but not all, of that unit's physical
+  content (for modules, its residual content ranges).
+- `included_ranges`: sorted inclusive physical intervals actually present
+  for that unit; an omitted unit has an empty array.
+
+`seed_count` and `expanded_count` include both complete and partial matches.
+`budget_partial_count` counts partial matches; `budget_omitted_count`
+counts completely excluded matches. `budget_exhausted` is true if either
+count is nonzero. Source lines shared by overlapping units are rendered
+once, with all contributing unit IDs preserved.
+
+`metadata` omits source content. `snippets` adds exact, deduplicated source
+segments with their text; offsets refer to the canonical assembled context.
+`context` adds the canonical `context.text` and its provenance
+`context.segments`. All three views describe the same selection.
 
 Python callers can use the same operation:
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.15.0
+
+- Direct queries can retain relevant physical-line fragments when whole
+  units exceed the rendered-context budget. Seed fragments precede container
+  expansion; source coordinates, provenance, file hashes and overlapping
+  content validation are preserved.
+- Query responses and the MCP output schema explicitly expose
+  `partial`, `included_ranges` and `budget_partial_count` in every view.
+  Budget omissions count only wholly excluded units.
+- Query-specific lexical ranking prioritizes exact symbol and qualified-name
+  matches, weights symbol, name, path and content, and recognizes identifier
+  components without counting generated aliases as independent query terms.
+  Broad body matches receive a length discount.
+- Existing CLI flags, artifact formats, unbounded bundle helpers and profile
+  comparison behavior remain unchanged.
+
 ## 0.14.0
 
 - Add `repogpt query`, `repogpt_query` and the Python
