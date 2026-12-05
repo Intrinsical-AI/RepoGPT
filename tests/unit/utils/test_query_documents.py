@@ -50,6 +50,18 @@ def _source_contents(result: dict[str, Any]) -> list[str]:
     ]
 
 
+def _ranges(*pairs: tuple[int, int]) -> list[dict[str, int]]:
+    return [{"start_line": start, "end_line": end} for start, end in pairs]
+
+
+def _assert_match_coverage(
+    match: dict[str, Any], *pairs: tuple[int, int], partial: bool = False
+) -> None:
+    assert match["included"] is bool(pairs)
+    assert match["partial"] is partial
+    assert match["included_ranges"] == _ranges(*pairs)
+
+
 def test_views_share_selection_and_provenance_without_copying_full_documents(
     tmp_path: Path,
 ) -> None:
@@ -95,6 +107,7 @@ def test_views_share_selection_and_provenance_without_copying_full_documents(
         "seed_count",
         "expanded_count",
         "budget_omitted_count",
+        "budget_partial_count",
         "budget_exhausted",
         "context_characters",
         "context_segment_count",
@@ -105,6 +118,7 @@ def test_views_share_selection_and_provenance_without_copying_full_documents(
     assert context["max_context_chars"] == DEFAULT_QUERY_CONTEXT_CHARS
     assert context["seed_count"] == context["expanded_count"] == 1
     assert context["budget_omitted_count"] == 0
+    assert context["budget_partial_count"] == 0
     assert context["budget_exhausted"] is False
     assert context["context_characters"] == len(context["context"]["text"])
     assert context["estimated_tokens"] == (context["context_characters"] + 3) // 4
@@ -114,7 +128,8 @@ def test_views_share_selection_and_provenance_without_copying_full_documents(
     assert [method["role"], parent["role"]] == ["seed", "container"]
     assert [method["unit_type"], parent["unit_type"]] == ["method", "class"]
     assert method["qualified_name"] == "Demo.method"
-    assert method["included"] and parent["included"]
+    _assert_match_coverage(method, (2, 3))
+    _assert_match_coverage(parent, (1, 3))
     segment = context["context"]["segments"][0]
     for key in ("scope", "snapshot_id", "file_sha256"):
         assert method[key] == parent[key] == segment[key]
@@ -133,6 +148,8 @@ def test_views_share_selection_and_provenance_without_copying_full_documents(
         "end_line",
         "role",
         "included",
+        "partial",
+        "included_ranges",
     }
 
 
@@ -204,12 +221,16 @@ def test_budget_counts_rendered_context_including_headers_and_unicode() -> None:
     too_small = query_documents([document], query_text="needle", max_context_chars=limit - 1)
 
     assert exact == {**result, "max_context_chars": limit}
-    assert too_small["matches"] == [{**result["matches"][0], "included": False}]
-    assert too_small["budget_omitted_count"] == 1
+    _assert_match_coverage(exact["matches"][0], (1, 2))
+    _assert_match_coverage(too_small["matches"][0], (1, 1), partial=True)
+    assert too_small["budget_omitted_count"] == 0
+    assert too_small["budget_partial_count"] == 1
     assert too_small["budget_exhausted"] is True
-    assert too_small["seed_count"] == 0
-    assert too_small["context"] == {"text": "", "segments": []}
-    assert too_small["context_characters"] == 0
+    assert too_small["seed_count"] == 1
+    assert _source_contents(too_small) == ["needle 👋\r\n"]
+    assert too_small["context_characters"] <= limit - 1
+    assert len(too_small["context"]["text"]) == too_small["context_characters"]
+    assert too_small["context"]["segments"][0]["end_line"] == 1
 
 
 def test_oversized_seed_is_reported_and_smaller_seed_fits_within_top_k() -> None:
@@ -225,13 +246,179 @@ def test_oversized_seed_is_reported_and_smaller_seed_fits_within_top_k() -> None
     )
 
     assert _match_ids(result) == ["big", "small"]
-    assert [match["included"] for match in result["matches"]] == [False, True]
+    _assert_match_coverage(result["matches"][0])
+    _assert_match_coverage(result["matches"][1], (1, 1))
     assert result["seed_count"] == 1
     assert result["expanded_count"] == 0
     assert result["budget_omitted_count"] == 1
+    assert result["budget_partial_count"] == 0
     assert result["context_characters"] == limit
     assert result["budget_exhausted"] is True
     assert _source_contents(result) == [small["content"]]
+
+
+def test_large_units_share_budget_before_either_consumes_it_entirely() -> None:
+    short_a = _document("a", path="a.py", content="needle first\n")
+    short_b = _document("b", path="b.py", content="needle second\n")
+    short_docs = [short_a, short_b]
+    anchors = query_documents(short_docs, query_text="needle")
+    limit = anchors["context_characters"]
+    # A greedy whole-unit selection of either seed could consume the entire cap.
+    big_docs = []
+    for doc in short_docs:
+        own = query_documents([doc], query_text="needle")["context_characters"]
+        filler = "x" * (limit - own - 1) + "\n"
+        big_docs.append({**doc, "end_line": 2, "content": doc["content"] + filler})
+    result = query_documents(big_docs, query_text="needle", max_context_chars=limit)
+
+    assert _match_ids(result) == ["a", "b"]
+    assert result["seed_count"] == result["budget_partial_count"] == 2
+    assert result["budget_omitted_count"] == 0
+    assert result["budget_exhausted"] is True
+    assert result["context"] == anchors["context"]
+    assert result["context_characters"] == limit
+    for match in result["matches"]:
+        _assert_match_coverage(match, (1, 1), partial=True)
+
+
+def test_deep_match_is_used_instead_of_an_unrelated_unit_prefix() -> None:
+    target_line = "    needle unique 👋\r\n"
+    content_lines = ["short unrelated\r\n"] * 100 + [target_line, "tail"]
+    document = _document(
+        "deep",
+        symbol="unrelated",
+        content="".join(content_lines),
+        end_line=len(content_lines),
+    )
+    anchor = {
+        **document,
+        "start_line": 101,
+        "end_line": 101,
+        "content": target_line,
+    }
+    expected = query_documents([anchor], query_text="needle unique")
+    result = query_documents(
+        [document], query_text="needle unique", max_context_chars=expected["context_characters"]
+    )
+    _assert_match_coverage(result["matches"][0], (101, 101), partial=True)
+    assert result["matches"][0]["start_line"] == 1
+    assert result["matches"][0]["end_line"] == len(content_lines)
+    assert result["context"] == expected["context"]
+    assert _source_contents(result) == [target_line]
+
+
+def test_an_unfit_best_matching_line_does_not_block_a_later_fitting_line() -> None:
+    target_line = "needle\n"
+    document = _document(
+        "oversized",
+        end_line=2,
+        content="needle unique " + "x" * 4000 + "\n" + target_line,
+    )
+    anchor = {**document, "start_line": 2, "content": target_line}
+    limit = query_documents([anchor], query_text="needle unique")["context_characters"]
+    result = query_documents([document], query_text="needle unique", max_context_chars=limit)
+
+    _assert_match_coverage(result["matches"][0], (2, 2), partial=True)
+    assert _source_contents(result) == [target_line]
+    assert result["context_characters"] == limit
+
+
+def test_metadata_only_match_uses_nonblank_anchor_but_infeasible_body_hits_do_not_use_filler() -> (
+    None
+):
+    filler = "short unrelated\n"
+    document = _document("metadata", end_line=2, content="\n" + filler)
+    anchor = {**document, "start_line": 2, "content": filler}
+    limit = query_documents([anchor], query_text="needle")["context_characters"]
+    result = query_documents([document], query_text="needle", max_context_chars=limit)
+    _assert_match_coverage(result["matches"][0], (2, 2), partial=True)
+    assert _source_contents(result) == [filler]
+
+    with_hit = {**document, "content": "needle " + "x" * 4000 + "\n" + filler}
+    omitted = query_documents([with_hit], query_text="needle", max_context_chars=limit)
+    _assert_match_coverage(omitted["matches"][0])
+    assert omitted["context"] == {"text": "", "segments": []}
+
+
+def test_disconnected_residual_windows_keep_physical_gaps_and_offsets() -> None:
+    first_line = "needle one 👋\r\n"
+    last_line = "needle two"
+    module = _document(
+        "module",
+        unit_type="module",
+        symbol="sample",
+        container_id="module",
+        end_line=100,
+        content=first_line + ("x" * 4000 + "\r\n") + last_line,
+        content_ranges=_ranges((1, 2), (100, 100)),
+    )
+    expected_document = {
+        **module,
+        "content": first_line + last_line,
+        "content_ranges": _ranges((1, 1), (100, 100)),
+    }
+    expected = query_documents([expected_document], query_text="needle")
+    options: dict[str, Any] = {
+        "query_text": "needle",
+        "max_context_chars": expected["context_characters"],
+    }
+    before = deepcopy(module)
+    result = query_documents([module], **options)
+    _assert_match_coverage(result["matches"][0], (1, 1), (100, 100), partial=True)
+    assert result["context"] == expected["context"]
+    assert result["context_characters"] == len(result["context"]["text"])
+    assert result["context_characters"] == options["max_context_chars"]
+    assert result["context_segment_count"] == 2
+    assert _source_contents(result) == [first_line, last_line]
+    assert (
+        result["context"]["segments"][1]["text_start"]
+        > (result["context"]["segments"][0]["text_end"])
+    )
+    metadata = query_documents([module], **options, view="metadata")
+    snippets = query_documents([module], **options, view="snippets")
+    assert metadata == {
+        **{name: value for name, value in result.items() if name != "context"},
+        "view": "metadata",
+    }
+    assert snippets == {
+        **metadata,
+        "view": "snippets",
+        "snippets": [
+            {**segment, "text": line}
+            for segment, line in zip(
+                result["context"]["segments"], (first_line, last_line), strict=True
+            )
+        ],
+    }
+    assert module == before
+
+
+def test_clipping_never_masks_conflicting_source_lines_outside_the_window() -> None:
+    prefix = "needle\n"
+    left = _document("left", end_line=2, content=prefix + "x" * 4000 + "\n")
+    right = _document("right", end_line=2, content=prefix + "y" * 4000 + "\n")
+    limit = query_documents([_document("anchor")], query_text="needle")["context_characters"]
+    with pytest.raises(ValueError, match="Conflicting context source line"):
+        query_documents([left, right], query_text="needle", max_context_chars=limit)
+
+
+def test_overlapping_fragments_share_source_lines_and_match_coverage() -> None:
+    one = "needle 👋\r\n"
+    left = _document("left", symbol="needle", end_line=3, content=one + "x" * 4000 + "\r\nlast")
+    right = {**left, "external_id": "right", "qualified_name": "right"}
+    anchor = {**left, "end_line": 1, "content": one}
+    limit = query_documents([anchor], query_text="needle")["context_characters"]
+    result = query_documents([right, left], query_text="needle", max_context_chars=limit)
+
+    assert _match_ids(result) == ["left", "right"]
+    assert result["seed_count"] == result["budget_partial_count"] == 2
+    assert result["budget_omitted_count"] == 0
+    assert result["context_characters"] == limit
+    assert _source_contents(result) == [one]
+    assert result["context"]["segments"][0]["external_ids"] == ["left", "right"]
+    for match in result["matches"]:
+        _assert_match_coverage(match, (1, 1), partial=True)
+    assert result == query_documents([left, right], query_text="needle", max_context_chars=limit)
 
 
 def test_structured_context_accepts_all_fitting_seeds_before_parent_expansion() -> None:
@@ -263,13 +450,21 @@ def test_structured_context_accepts_all_fitting_seeds_before_parent_expansion() 
         docs, **options, profile=STRUCTURED_PROFILE, max_context_chars=flat["context_characters"]
     )
 
-    assert result["context"] == flat["context"]
+    assert result["context"]["text"] == flat["context"]["text"]
+    assert result["context"]["segments"][0] == {
+        **flat["context"]["segments"][0],
+        "external_ids": ["method", "parent"],
+    }
+    assert result["context"]["segments"][1:] == flat["context"]["segments"][1:]
     assert _match_ids(result) == ["method", "other", "parent"]
-    assert [match["included"] for match in result["matches"]] == [True, True, False]
+    _assert_match_coverage(result["matches"][0], (2, 2))
+    _assert_match_coverage(result["matches"][1], (1, 1))
+    _assert_match_coverage(result["matches"][2], (2, 2), partial=True)
     assert [match["role"] for match in result["matches"]] == ["seed", "seed", "container"]
     assert result["seed_count"] == 2
-    assert result["expanded_count"] == 0
-    assert result["budget_omitted_count"] == 1
+    assert result["expanded_count"] == 1
+    assert result["budget_omitted_count"] == 0
+    assert result["budget_partial_count"] == 1
 
 
 def test_shared_parent_and_overlapping_seeds_have_single_context_and_unique_matches() -> None:
@@ -321,6 +516,8 @@ def test_structured_context_uses_residual_module_ranges_for_budget_and_provenanc
     }
     result = query_documents([module, seed], **args)
     assert _source_contents(result) == ["# first\r\n" + seed["content"], "# distant 👋"]
+    _assert_match_coverage(result["matches"][0], (2, 3))
+    _assert_match_coverage(result["matches"][1], (1, 1), (6, 6))
     assert [(part["start_line"], part["end_line"]) for part in result["context"]["segments"]] == [
         (1, 3),
         (6, 6),
@@ -334,8 +531,10 @@ def test_structured_context_uses_residual_module_ranges_for_budget_and_provenanc
     too_small = query_documents(
         [module, seed], **args, max_context_chars=result["context_characters"] - 1
     )
-    assert too_small["expanded_count"] == 0
-    assert _source_contents(too_small) == [seed["content"]]
+    assert too_small["expanded_count"] == 1
+    assert too_small["budget_partial_count"] == 1
+    _assert_match_coverage(too_small["matches"][1], (1, 1), partial=True)
+    assert _source_contents(too_small) == ["# first\r\n" + seed["content"]]
 
 
 @pytest.mark.parametrize("field", ["scope", "snapshot_id", "source_id", "path", "file_hash"])
@@ -371,13 +570,15 @@ def test_zero_budget_zero_top_k_and_no_match_have_distinct_descriptors() -> None
     zero_k = query_documents([document], query_text="needle", top_k=0)
     unmatched = query_documents([document], query_text="unmatched")
     assert _match_ids(zero_budget) == ["seed"]
-    assert zero_budget["matches"][0]["included"] is False
+    _assert_match_coverage(zero_budget["matches"][0])
     assert zero_budget["budget_exhausted"] is True
+    assert zero_budget["budget_omitted_count"] == 1
     for result in (zero_k, unmatched):
         assert result["matches"] == []
         assert result["budget_exhausted"] is False
     for result in (zero_budget, zero_k, unmatched):
         assert result["seed_count"] == result["expanded_count"] == 0
+        assert result["budget_partial_count"] == 0
         assert result["context"] == {"text": "", "segments": []}
         assert result["estimated_tokens"] == result["context_segment_count"] == 0
 

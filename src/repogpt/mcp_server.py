@@ -214,6 +214,11 @@ def _query_schema() -> dict[str, Any]:
             "end_line": line,
             "role": {"enum": ["seed", "container"]},
             "included": {"type": "boolean"},
+            "partial": {"type": "boolean"},
+            "included_ranges": {
+                "type": "array",
+                "items": _object({"start_line": line, "end_line": line}),
+            },
         }
     )
     segment_properties: dict[str, Any] = {
@@ -238,6 +243,7 @@ def _query_schema() -> dict[str, Any]:
                 "seed_count",
                 "expanded_count",
                 "budget_omitted_count",
+                "budget_partial_count",
                 "context_characters",
                 "context_segment_count",
                 "estimated_tokens",
