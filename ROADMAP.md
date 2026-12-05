@@ -1,6 +1,6 @@
 # RepoGPT Roadmap
 
-This roadmap starts after the current 0.14.0 source baseline:
+This roadmap starts after the current 0.15.0 source baseline:
 
 - CLI and MCP stdio interfaces
 - AST export (`schema_version: "3"`)
@@ -9,7 +9,7 @@ This roadmap starts after the current 0.14.0 source baseline:
 - golden artifact schema validation in integration tests
 - Native SDK MCP targeting 2025-11-25, structured results, output schemas, configurable comparison, and atomic artifact file output
 - public flat/structured bundle helpers and comparison for `flat_rag_v3` and `structured_rag_v3`, with provenance-aware deduplicated model context
-- direct CLI and MCP retrieval with filters, bounded whole-unit selection and metadata, snippet or context views
+- direct CLI and MCP retrieval with filters, weighted identifier-aware lexical ranking, bounded physical-line fragments, explicit partial selection and metadata, snippet or context views
 
 The items below are forward-looking only.
 

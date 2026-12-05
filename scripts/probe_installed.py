@@ -175,6 +175,23 @@ def check_base_install() -> dict[str, Any]:
     query = json.loads(run_cli("query", str(artifact), "helper", "--symbol", "helper"))
     assert query["seed_count"] == 1 and "def helper():" in query["context"]["text"]
     assert query["context_characters"] <= query["max_context_chars"]
+    assert not query["matches"][0]["partial"]
+    partial = json.loads(
+        run_cli(
+            "query",
+            str(artifact),
+            "helper",
+            "--symbol",
+            "helper",
+            "--max-context-chars",
+            str(query["context_characters"] - 1),
+        )
+    )
+    assert partial["seed_count"] == partial["budget_partial_count"] == 1
+    assert partial["budget_omitted_count"] == 0 and partial["budget_exhausted"]
+    assert partial["matches"][0]["included"] and partial["matches"][0]["partial"]
+    assert partial["matches"][0]["included_ranges"] == [{"start_line": 1, "end_line": 1}]
+    assert partial["context_characters"] <= partial["max_context_chars"]
     result = subprocess.run(
         [*launcher_command("repogpt", Path.cwd() / "mcp-base-guard.json"), "mcp"],
         capture_output=True,
@@ -186,6 +203,7 @@ def check_base_install() -> dict[str, Any]:
         "query": {
             "seed_count": query["seed_count"],
             "context_characters": query["context_characters"],
+            "partial": True,
         }
     }
 
@@ -355,6 +373,48 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
             )
             assert bounded["context"] == {"text": "", "segments": []}
             assert bounded["budget_exhausted"] and bounded["budget_omitted_count"] == 1
+            assert bounded["budget_partial_count"] == 0
+            full_arguments = {**query_arguments, "profile": "flat_rag_v3", "view": "context"}
+            full = payload(
+                "repogpt_query", await session.call_tool("repogpt_query", full_arguments)
+            )
+            assert full["seed_count"] == 1 and not full["matches"][0]["partial"]
+            partial_cap = full["context_characters"] - 1
+            for view in ("metadata", "snippets", "context"):
+                partial = payload(
+                    "repogpt_query",
+                    await session.call_tool(
+                        "repogpt_query",
+                        {**full_arguments, "view": view, "max_context_chars": partial_cap},
+                    ),
+                )
+                assert partial == json.loads(
+                    run_cli(
+                        "query",
+                        str(artifact),
+                        "helper",
+                        "--path",
+                        "*.py",
+                        "--unit-type",
+                        "method",
+                        "--symbol",
+                        "helper",
+                        "--language",
+                        "py",
+                        "--tests",
+                        "exclude",
+                        "--view",
+                        view,
+                        "--max-context-chars",
+                        str(partial_cap),
+                    )
+                )
+                assert partial["seed_count"] == partial["budget_partial_count"] == 1
+                assert partial["budget_exhausted"] and partial["budget_omitted_count"] == 0
+                assert partial["context_characters"] <= partial_cap
+                match = partial["matches"][0]
+                assert match["included"] and match["partial"]
+                assert match["included_ranges"] == [{"start_line": 4, "end_line": 4}]
             assert digest(artifact.read_bytes()) == artifact_before
             state_before = {
                 path.relative_to(work).as_posix(): digest(path.read_bytes())
@@ -386,6 +446,7 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
         "query": {
             "views": query_receipt,
             "zero_budget": True,
+            "partial_views": True,
             "artifact_unchanged": True,
         },
         "refused_publication": {

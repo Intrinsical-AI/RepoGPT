@@ -312,6 +312,7 @@ def test_query_transport_and_application_parity(
         assert cli.returncode == 0, cli.stderr
         assert json.loads(cli.stdout) == expected
     assert expected["seed_count"] == expected["expanded_count"] == 1
+    assert expected["budget_partial_count"] == expected["budget_omitted_count"] == 0
     assert {match["path"] for match in expected["matches"]} == {"src/app.py"}
     assert [match["role"] for match in expected["matches"]] == ["seed", "container"]
     documents = {doc["external_id"]: doc for doc in json.loads(before)["documents"]}
@@ -320,6 +321,11 @@ def test_query_transport_and_application_parity(
         assert match["scope"] == source["scope"]
         assert match["snapshot_id"] == source["snapshot_id"]
         assert match["file_sha256"] == source["metadata"]["file"]["sha256"]
+        assert match["included"] is True and match["partial"] is False
+        assert match["included_ranges"] == [
+            {"start_line": source["start_line"], "end_line": source["end_line"]}
+        ]
+    TOOLS["repogpt_query"].output_validator.validate(expected)
     assert expected["context_characters"] <= expected["max_context_chars"]
     assert ("context" in expected) == (view == "context")
     assert ("snippets" in expected) == (view == "snippets")
@@ -340,6 +346,65 @@ def test_query_zero_budget(query_artifact: Path, transport: str) -> None:
     assert empty["context"] == {"text": "", "segments": []}
     assert empty["context_characters"] == empty["seed_count"] == 0
     assert empty["budget_exhausted"] and empty["budget_omitted_count"] == 1
+    assert empty["budget_partial_count"] == 0
+    assert empty["matches"][0]["included"] is False
+    assert empty["matches"][0]["partial"] is False
+    assert empty["matches"][0]["included_ranges"] == []
+    TOOLS["repogpt_query"].output_validator.validate(empty)
+
+
+@pytest.mark.parametrize("view", ["metadata", "snippets", "context"])
+@pytest.mark.parametrize("transport", ["cli", "mcp"])
+def test_query_partial_fragment_transport_and_schema(
+    query_artifact: Path, view: str, transport: str
+) -> None:
+    before = query_artifact.read_bytes()
+    arguments: dict[str, Any] = {
+        "artifact_path": str(query_artifact),
+        "query": "helper",
+        "unit_types": ["method"],
+        "view": view,
+    }
+    full = build_repository_operations().query(**arguments).payload
+    limit = full["context_characters"] - 1
+    if transport == "mcp":
+        response = _call("repogpt_query", {**arguments, "max_context_chars": limit})
+        assert not response.isError
+        payload = _payload(response)
+    else:
+        cli = _query_cli(
+            query_artifact,
+            "--unit-type",
+            "method",
+            "--view",
+            view,
+            "--max-context-chars",
+            str(limit),
+        )
+        assert cli.returncode == 0, cli.stderr
+        payload = json.loads(cli.stdout)
+    expected = build_repository_operations().query(**arguments, max_context_chars=limit).payload
+    assert payload == expected
+    TOOLS["repogpt_query"].output_validator.validate(payload)
+    assert payload["budget_exhausted"] is True
+    assert payload["budget_partial_count"] == payload["seed_count"] == 1
+    assert payload["budget_omitted_count"] == 0
+    assert payload["context_characters"] <= limit
+    assert payload["matches"] == [
+        {
+            **full["matches"][0],
+            "partial": True,
+            "included_ranges": [{"start_line": 2, "end_line": 2}],
+        }
+    ]
+    if view == "context":
+        segment = payload["context"]["segments"][0]
+        assert payload["context"]["text"][segment["text_start"] : segment["text_end"]] == (
+            "    def helper(self):\n"
+        )
+    elif view == "snippets":
+        assert [segment["text"] for segment in payload["snippets"]] == ["    def helper(self):\n"]
+    assert query_artifact.read_bytes() == before
 
 
 def test_mcp_query_transport_bound(query_artifact: Path) -> None:

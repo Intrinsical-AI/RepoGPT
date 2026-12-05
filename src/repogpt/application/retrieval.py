@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any
@@ -18,6 +21,10 @@ QUERY_LANGUAGES = ("py", "md")
 QUERY_TESTS = ("all", "only", "exclude")
 DEFAULT_QUERY_CONTEXT_CHARS = 12_000
 SourceKey = tuple[str, str, str, str, str]
+QueryLexeme = tuple[str, set[str]]
+_QUERY_LEXEME = re.compile(r"\w+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_DIGIT_BOUNDARY = re.compile(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)")
 
 
 @dataclass
@@ -73,6 +80,47 @@ def validate_query_options(
 
 def _tokenize(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9_]+", text.lower()))
+
+
+def _query_tokens(text: str) -> set[str]:
+    """Keep full lexemes and add snake/camel/acronym/digit identifier components."""
+    tokens: set[str] = set()
+    for lexeme in set(_QUERY_LEXEME.findall(text)):
+        tokens.add(lexeme.casefold())
+        if lexeme.isdecimal() or (lexeme.isalpha() and (lexeme.islower() or lexeme.isupper())):
+            continue
+        for compound in lexeme.split("_"):
+            if not compound:
+                continue
+            tokens.add(compound.casefold())
+            for part in _CAMEL_BOUNDARY.split(compound):
+                folded = part.casefold()
+                tokens.add(folded)
+                if not folded.isalpha() and not folded.isdecimal():
+                    tokens.update(_DIGIT_BOUNDARY.split(folded))
+    return tokens
+
+
+def _query_lexemes(text: str) -> list[QueryLexeme]:
+    """Group generated aliases under their original normalized query lexemes."""
+    groups: dict[str, set[str]] = {}
+    for lexeme in set(_QUERY_LEXEME.findall(text)):
+        full = lexeme.casefold()
+        groups.setdefault(full, set()).update(_query_tokens(lexeme) - {full})
+    return sorted(groups.items())
+
+
+def _lexeme_quality(lexeme: QueryLexeme, vocabulary: set[str]) -> float:
+    full, aliases = lexeme
+    if full in vocabulary:
+        return 1.0
+    if not aliases:
+        return 0.0
+    hits = aliases & vocabulary
+    # A shared number alone is not evidence for a compound identifier.
+    if not any(not alias.isnumeric() for alias in hits):
+        return 0.0
+    return len(hits) / (1 + len(aliases))
 
 
 def _retrievable(document: dict[str, Any]) -> bool:
@@ -156,33 +204,44 @@ def _context_document_lines(document: dict[str, Any]) -> list[tuple[int, str]]:
     return list(zip(positions, lines, strict=True))
 
 
-def _context_sources(items: list[dict[str, Any]]) -> list[_ContextSource]:
-    sources: dict[SourceKey, _ContextSource] = {}
-    for document in items:
-        key = _context_source_key(document)
-        source = sources.setdefault(key, _ContextSource(key))
-        external_id = _context_text(document, "external_id")
-        if external_id not in source.external_ids:
-            source.external_ids.append(external_id)
-        for number, text in _context_document_lines(document):
-            previous = source.lines.get(number)
-            if previous is not None and previous != text:
-                raise ValueError(f"Conflicting context source line {key[3]}:{number}")
-            source.lines[number] = text
-            source.owners.setdefault(number, set()).add(external_id)
-    for source in sources.values():
+def _merge_context_lines(
+    source: _ContextSource, external_id: str, lines: Iterable[tuple[int, str]]
+) -> None:
+    if external_id not in source.external_ids:
+        source.external_ids.append(external_id)
+    for number, text in lines:
+        previous = source.lines.get(number)
+        if previous is not None and previous != text:
+            raise ValueError(f"Conflicting context source line {source.key[3]}:{number}")
+        source.lines[number] = text
+        source.owners.setdefault(number, set()).add(external_id)
+
+
+def _validate_context_sources(sources: Iterable[_ContextSource]) -> None:
+    for source in sources:
         last_line = max(source.lines, default=0)
         if any(
             number < last_line and not text.endswith(("\n", "\r"))
             for number, text in source.lines.items()
         ):
             raise ValueError("Invalid context physical line: missing newline before a later line")
+
+
+def _context_sources(items: list[dict[str, Any]]) -> list[_ContextSource]:
+    sources: dict[SourceKey, _ContextSource] = {}
+    for document in items:
+        key = _context_source_key(document)
+        source = sources.setdefault(key, _ContextSource(key))
+        _merge_context_lines(
+            source, _context_text(document, "external_id"), _context_document_lines(document)
+        )
+    _validate_context_sources(sources.values())
     return list(sources.values())
 
 
-def _context_intervals(source: _ContextSource) -> list[tuple[int, int]]:
+def _context_intervals(positions: Iterable[int]) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
-    for number in sorted(source.lines):
+    for number in sorted(positions):
         if intervals and number == intervals[-1][1] + 1:
             intervals[-1] = intervals[-1][0], number
         else:
@@ -190,27 +249,32 @@ def _context_intervals(source: _ContextSource) -> list[tuple[int, int]]:
     return intervals
 
 
-def _assemble_context(items: list[dict[str, Any]]) -> dict[str, Any]:
+def _context_header(key: SourceKey, start: int, end: int) -> str:
+    _, snapshot_id, source_id, path, _ = key
+    return (
+        json.dumps(
+            {
+                "source_id": source_id,
+                "snapshot_id": snapshot_id,
+                "path": path,
+                "start_line": start,
+                "end_line": end,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+
+
+def _render_context(sources: Iterable[_ContextSource]) -> dict[str, Any]:
     text_parts: list[str] = []
     segments: list[dict[str, Any]] = []
     offset = 0
-    for source in _context_sources(items):
+    for source in sources:
         scope, snapshot_id, source_id, path, file_hash = source.key
-        for start, end in _context_intervals(source):
-            header = (
-                json.dumps(
-                    {
-                        "source_id": source_id,
-                        "snapshot_id": snapshot_id,
-                        "path": path,
-                        "start_line": start,
-                        "end_line": end,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                + "\n"
-            )
+        for start, end in _context_intervals(source.lines):
+            header = _context_header(source.key, start, end)
             separator = "\n\n" if text_parts else ""
             content = "".join(source.lines[number] for number in range(start, end + 1))
             owners = {owner for number in range(start, end + 1) for owner in source.owners[number]}
@@ -232,6 +296,10 @@ def _assemble_context(items: list[dict[str, Any]]) -> dict[str, Any]:
             text_parts.extend((separator, header, content))
             offset += len(content)
     return {"text": "".join(text_parts), "segments": segments}
+
+
+def _assemble_context(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return _render_context(_context_sources(items))
 
 
 def _bundle(
@@ -277,6 +345,53 @@ def rank_documents(documents: list[dict[str, Any]], query_text: str) -> list[dic
             ),
         )
         if rank > 0
+    ]
+
+
+def _rank_query_documents(
+    documents: list[dict[str, Any]], query_text: str, query_lexemes: list[QueryLexeme]
+) -> list[dict[str, Any]]:
+    """Rank validated query candidates without changing historical profile helpers."""
+    query_symbol = query_text.strip().casefold()
+    if not query_lexemes:
+        return []
+
+    def score(document: dict[str, Any]) -> tuple[bool, float]:
+        symbol = document["symbol"] or ""
+        qualified_name = document["qualified_name"]
+        exact = query_symbol in (symbol.casefold(), qualified_name.casefold())
+        points = [0.0] * len(query_lexemes)
+        # Each original query lexeme earns credit only for its best weighted field.
+        for field_text, weight in (
+            (symbol, 8.0),
+            (qualified_name, 4.0),
+            (document["path"], 2.0),
+            (document["content"], 1.0),
+        ):
+            if all(point >= weight for point in points):
+                break
+            vocabulary = _query_tokens(field_text)
+            if weight == 1.0:
+                # Broad bodies have more opportunities for incidental overlap.
+                weight /= 1 + math.log2(max(1.0, len(vocabulary) / 64))
+            for index, lexeme in enumerate(query_lexemes):
+                if points[index] < weight:
+                    points[index] = max(points[index], weight * _lexeme_quality(lexeme, vocabulary))
+        return exact, sum(points)
+
+    scored = [(score(document), document) for document in documents if _retrievable(document)]
+    return [
+        document
+        for (exact, points), document in sorted(
+            scored,
+            key=lambda item: (
+                not item[0][0],
+                -item[0][1],
+                len(item[1]["qualified_name"]),
+                item[1]["external_id"],
+            ),
+        )
+        if exact or points > 0
     ]
 
 
@@ -384,6 +499,218 @@ def _query_documents_by_id(documents: list[dict[str, Any]]) -> dict[str, dict[st
     return by_id
 
 
+@dataclass(frozen=True)
+class _QueryUnit:
+    document: dict[str, Any]
+    key: SourceKey
+    lines: dict[int, str]
+    role: str
+
+
+class _BoundedContext:
+    """Track source evidence separately from selected physical lines and exact rendered cost."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.sources: dict[SourceKey, _ContextSource] = {}
+        self.selected: dict[SourceKey, set[int]] = {}
+        # Interval endpoints permit O(1) marginal cost without rendering on every line.
+        self.starts: dict[tuple[SourceKey, int], int] = {}
+        self.ends: dict[tuple[SourceKey, int], int] = {}
+        self.characters = 0
+        self.reclaimed_characters = 0
+
+    def register(self, document: dict[str, Any], role: str) -> _QueryUnit:
+        key = _context_source_key(document)
+        lines = dict(_context_document_lines(document))
+        source = self.sources.setdefault(key, _ContextSource(key))
+        _merge_context_lines(source, document["external_id"], lines.items())
+        return _QueryUnit(document, key, lines, role)
+
+    def covered(self, unit: _QueryUnit) -> set[int]:
+        return self.selected.get(unit.key, set()) & unit.lines.keys()
+
+    def try_all(self, units: list[_QueryUnit]) -> bool:
+        proposed = {key: set(numbers) for key, numbers in self.selected.items()}
+        for unit in units:
+            proposed.setdefault(unit.key, set()).update(unit.lines)
+        starts: dict[tuple[SourceKey, int], int] = {}
+        ends: dict[tuple[SourceKey, int], int] = {}
+        characters = 0
+        for key, numbers in proposed.items():
+            source = self.sources[key]
+            for start, end in _context_intervals(numbers):
+                characters += 2 if starts else 0
+                characters += len(_context_header(key, start, end))
+                characters += sum(len(source.lines[number]) for number in range(start, end + 1))
+                if characters > self.limit:
+                    return False
+                starts[key, start] = end
+                ends[key, end] = start
+        self.selected = proposed
+        self.starts = starts
+        self.ends = ends
+        self.characters = characters
+        return True
+
+    def try_line(self, unit: _QueryUnit, number: int) -> bool:
+        key = unit.key
+        selected = self.selected.setdefault(key, set())
+        if number in selected:
+            return True
+        line_size = len(unit.lines[number])
+        if line_size > self.limit:
+            return False
+
+        # Adding a line either starts, extends or joins adjacent rendered intervals.
+        left = self.ends.get((key, number - 1))
+        right = self.starts.get((key, number + 1))
+        start = number if left is None else left
+        end = number if right is None else right
+        delta = line_size + len(_context_header(key, start, end))
+        if left is not None:
+            delta -= len(_context_header(key, left, number - 1))
+        if right is not None:
+            delta -= len(_context_header(key, number + 1, right))
+        if left is None and right is None and self.starts:
+            delta += 2
+        elif left is not None and right is not None:
+            delta -= 2
+        if self.characters + delta > self.limit:
+            return False
+
+        if left is not None:
+            del self.starts[key, left]
+            del self.ends[key, number - 1]
+        if right is not None:
+            del self.starts[key, number + 1]
+            del self.ends[key, right]
+        self.starts[key, start] = end
+        self.ends[key, end] = start
+        selected.add(number)
+        self.characters += delta
+        self.reclaimed_characters += max(0, -delta)
+        return True
+
+    def render(self, units: list[_QueryUnit]) -> dict[str, Any]:
+        # Order sources by their first included match, and owners by attempted match order.
+        keys = dict.fromkeys(unit.key for unit in units if self.covered(unit))
+        sources = []
+        for key in keys:
+            evidence = self.sources[key]
+            numbers = self.selected[key]
+            sources.append(
+                _ContextSource(
+                    key,
+                    {number: evidence.lines[number] for number in numbers},
+                    {number: evidence.owners[number] for number in numbers},
+                    evidence.external_ids,
+                )
+            )
+        context = _render_context(sources)
+        if len(context["text"]) != self.characters:
+            raise RuntimeError("Bounded context character accounting differs from rendering")
+        return context
+
+
+@dataclass
+class _FragmentSelection:
+    unit: _QueryUnit
+    hits: deque[int]
+    fallback: deque[int]
+    neighbors: deque[int] = field(default_factory=deque)
+    selected: set[int] = field(default_factory=set)
+
+    def advance(self, context: _BoundedContext, candidates: deque[int]) -> bool:
+        while candidates:
+            number = candidates.popleft()
+            if number in self.selected or not context.try_line(self.unit, number):
+                continue
+            self.selected.add(number)
+            self.neighbors.extend(
+                neighbor
+                for neighbor in (number - 1, number + 1)
+                if neighbor in self.unit.lines and neighbor not in self.selected
+            )
+            return True
+        return False
+
+
+def _fragment_selection(unit: _QueryUnit, query_lexemes: list[QueryLexeme]) -> _FragmentSelection:
+    nonblank = [number for number, text in unit.lines.items() if text.strip()]
+    scores = []
+    for number in nonblank:
+        vocabulary = _query_tokens(unit.lines[number])
+        overlap = sum(_lexeme_quality(lexeme, vocabulary) for lexeme in query_lexemes)
+        if overlap:
+            scores.append((-overlap, number))
+    hits = deque(number for _, number in sorted(scores))
+    return _FragmentSelection(unit, hits, deque() if hits else deque(nonblank))
+
+
+def _select_fragments(
+    context: _BoundedContext, units: list[_QueryUnit], query_lexemes: list[QueryLexeme]
+) -> None:
+    # Validate the complete attempted source evidence, including lines outside the budget.
+    _validate_context_sources(context.sources.values())
+    if context.try_all(units) or context.limit == 0:
+        return
+
+    reclaimed_before = context.reclaimed_characters
+    fragments = [_fragment_selection(unit, query_lexemes) for unit in units]
+    # Give each candidate one feasible anchor before spending budget on further lexical hits.
+    # Nonmatching anchors are only relevant to candidates matched via metadata.
+    for fragment in fragments:
+        if not fragment.advance(context, fragment.hits):
+            fragment.advance(context, fragment.fallback)
+
+    active = fragments
+    while active:
+        active = [fragment for fragment in active if fragment.advance(context, fragment.hits)]
+
+    # Grow exact neighboring source lines fairly, without unrelated disconnected filler.
+    active = fragments
+    while active:
+        active = [fragment for fragment in active if fragment.advance(context, fragment.neighbors)]
+
+    # Joining two intervals can reclaim a header and separator. Give previously
+    # uncovered candidates one bounded chance to use that newly available space.
+    if context.reclaimed_characters > reclaimed_before:
+        for unit in units:
+            if not context.covered(unit):
+                fragment = _fragment_selection(unit, query_lexemes)
+                if not fragment.advance(context, fragment.hits):
+                    fragment.advance(context, fragment.fallback)
+
+
+def _query_match(unit: _QueryUnit, selected: set[int]) -> dict[str, Any]:
+    scope, snapshot_id, _, _, file_sha256 = unit.key
+    return {
+        name: unit.document[name]
+        for name in (
+            "external_id",
+            "source_id",
+            "path",
+            "language",
+            "unit_type",
+            "symbol",
+            "qualified_name",
+            "start_line",
+            "end_line",
+        )
+    } | {
+        "scope": scope,
+        "snapshot_id": snapshot_id,
+        "file_sha256": file_sha256,
+        "role": unit.role,
+        "included": bool(selected),
+        "partial": bool(selected) and len(selected) != len(unit.lines),
+        "included_ranges": [
+            {"start_line": start, "end_line": end} for start, end in _context_intervals(selected)
+        ],
+    }
+
+
 def query_documents(
     documents: list[dict[str, Any]],
     *,
@@ -398,7 +725,7 @@ def query_documents(
     view: str = "context",
     max_context_chars: int = DEFAULT_QUERY_CONTEXT_CHARS,
 ) -> dict[str, Any]:
-    """Retrieve whole code units, preferring ranked seeds over their immediate containers."""
+    """Retrieve ranked units or physical-line fragments within the canonical context budget."""
     validate_query_options(
         top_k=top_k,
         paths=paths,
@@ -429,48 +756,18 @@ def query_documents(
         and (not unit_types or document["unit_type"] in unit_types)
         and (not symbols or document["symbol"] in symbols or document["qualified_name"] in symbols)
     ]
-    seeds = rank_documents(candidates, query_text)[:top_k]
-    items: list[dict[str, Any]] = []
-    matches: list[dict[str, Any]] = []
-    context = _assemble_context(items)
-
-    def try_add(document: dict[str, Any], role: str) -> bool:
-        nonlocal context
-        proposed = _assemble_context([*items, document])
-        included = len(proposed["text"]) <= max_context_chars
-        scope, snapshot_id, _, _, file_sha256 = _context_source_key(document)
-        matches.append(
-            {
-                name: document[name]
-                for name in (
-                    "external_id",
-                    "source_id",
-                    "path",
-                    "language",
-                    "unit_type",
-                    "symbol",
-                    "qualified_name",
-                    "start_line",
-                    "end_line",
-                )
-            }
-            | {
-                "scope": scope,
-                "snapshot_id": snapshot_id,
-                "file_sha256": file_sha256,
-                "role": role,
-                "included": included,
-            }
-        )
-        if included:
-            items.append(document)
-            context = proposed
-        return included
-
-    accepted_seeds = [seed for seed in seeds if try_add(seed, "seed")]
+    query_lexemes = _query_lexemes(query_text)
+    seeds = _rank_query_documents(candidates, query_text, query_lexemes)[:top_k]
+    selection = _BoundedContext(max_context_chars)
+    seed_units = [selection.register(seed, "seed") for seed in seeds]
+    _select_fragments(selection, seed_units, query_lexemes)
+    container_units: list[_QueryUnit] = []
     if profile == STRUCTURED_PROFILE:
         seen = {seed["external_id"] for seed in seeds}
-        for seed in accepted_seeds:
+        for unit in seed_units:
+            if not selection.covered(unit):
+                continue
+            seed = unit.document
             container_id = seed["container_id"]
             container = by_id.get(container_id)
             if container is None or not _retrievable(container):
@@ -480,9 +777,14 @@ def query_documents(
             if container_id in seen or not matches_source(container):
                 continue
             seen.add(container_id)
-            try_add(container, "container")
+            container_units.append(selection.register(container, "container"))
+        _select_fragments(selection, container_units, query_lexemes)
 
-    omitted = len(matches) - len(items)
+    units = [*seed_units, *container_units]
+    matches = [_query_match(unit, selection.covered(unit)) for unit in units]
+    context = selection.render(units)
+    omitted = sum(not match["included"] for match in matches)
+    partial = sum(match["partial"] for match in matches)
     characters = len(context["text"])
     result = {
         "query_text": query_text,
@@ -490,10 +792,13 @@ def query_documents(
         "view": view,
         "top_k": top_k,
         "max_context_chars": max_context_chars,
-        "seed_count": len(accepted_seeds),
-        "expanded_count": len(items) - len(accepted_seeds),
+        "seed_count": sum(match["included"] and match["role"] == "seed" for match in matches),
+        "expanded_count": sum(
+            match["included"] and match["role"] == "container" for match in matches
+        ),
         "budget_omitted_count": omitted,
-        "budget_exhausted": omitted > 0,
+        "budget_partial_count": partial,
+        "budget_exhausted": omitted > 0 or partial > 0,
         "context_characters": characters,
         "context_segment_count": len(context["segments"]),
         "estimated_tokens": (characters + 3) // 4,
