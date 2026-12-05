@@ -21,7 +21,16 @@ from mcp.shared.exceptions import McpError
 from repogpt import __version__
 from repogpt.application.export_policy import REPO_KEY_PATTERN
 from repogpt.application.extensions import UnsupportedExtensionsError
-from repogpt.application.retrieval import FLAT_PROFILE, STRUCTURED_PROFILE
+from repogpt.application.retrieval import (
+    DEFAULT_QUERY_CONTEXT_CHARS,
+    FLAT_PROFILE,
+    QUERY_LANGUAGES,
+    QUERY_PROFILES,
+    QUERY_TESTS,
+    QUERY_UNIT_TYPES,
+    QUERY_VIEWS,
+    STRUCTURED_PROFILE,
+)
 from repogpt.domain.errors import (
     ArtifactConsistencyError,
     CollectionFailure,
@@ -49,6 +58,10 @@ def _analyze(**arguments: Any) -> OperationResult:
 
 def _compare(**arguments: Any) -> OperationResult:
     return build_repository_operations().compare(**arguments)
+
+
+def _query(**arguments: Any) -> OperationResult:
+    return build_repository_operations().query(**arguments)
 
 
 def _bounded_export(outcome: OperationResult) -> OperationResult:
@@ -182,6 +195,79 @@ def _comparison_schema() -> dict[str, Any]:
     }
 
 
+def _query_schema() -> dict[str, Any]:
+    count = {"type": "integer", "minimum": 0}
+    line = {"type": "integer", "minimum": 1}
+    match = _object(
+        {
+            "external_id": _PATH,
+            "scope": _PATH,
+            "snapshot_id": _PATH,
+            "source_id": _PATH,
+            "path": _PATH,
+            "file_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "language": {"enum": list(QUERY_LANGUAGES)},
+            "unit_type": {"enum": list(QUERY_UNIT_TYPES)},
+            "symbol": {"type": ["string", "null"]},
+            "qualified_name": _PATH,
+            "start_line": line,
+            "end_line": line,
+            "role": {"enum": ["seed", "container"]},
+            "included": {"type": "boolean"},
+        }
+    )
+    segment_properties: dict[str, Any] = {
+        "scope": _PATH,
+        "snapshot_id": _PATH,
+        "source_id": _PATH,
+        "path": _PATH,
+        "file_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "start_line": line,
+        "end_line": line,
+        "text_start": count,
+        "text_end": count,
+        "external_ids": {"type": "array", "items": _PATH},
+    }
+    common = {
+        "query_text": {"type": "string"},
+        "profile": {"enum": list(QUERY_PROFILES)},
+        **dict.fromkeys(
+            (
+                "top_k",
+                "max_context_chars",
+                "seed_count",
+                "expanded_count",
+                "budget_omitted_count",
+                "context_characters",
+                "context_segment_count",
+                "estimated_tokens",
+            ),
+            count,
+        ),
+        "budget_exhausted": {"type": "boolean"},
+        "matches": {"type": "array", "items": match},
+    }
+    context = _object(
+        {
+            "text": {"type": "string"},
+            "segments": {"type": "array", "items": _object(segment_properties)},
+        }
+    )
+    snippets = {
+        "type": "array",
+        "items": _object({**segment_properties, "text": {"type": "string"}}),
+    }
+    return {
+        "type": "object",
+        "oneOf": [
+            _object({**common, "view": {"const": "metadata"}}),
+            _object({**common, "view": {"const": "snippets"}, "snippets": snippets}),
+            _object({**common, "view": {"const": "context"}, "context": context}),
+            ERROR_SCHEMA,
+        ],
+    }
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     tool: types.Tool
@@ -255,6 +341,32 @@ TOOLS = {
         _comparison_schema(),
         _compare,
     ),
+    "repogpt_query": _spec(
+        "repogpt_query",
+        "Retrieve filtered code units with an assembled context budget.",
+        _object(
+            {
+                "artifact_path": _PATH,
+                "query": {"type": "string"},
+                "top_k": {"type": "integer", "minimum": 0, "default": 3},
+                "paths": {"type": "array", "items": _PATH},
+                "unit_types": {"type": "array", "items": {"enum": list(QUERY_UNIT_TYPES)}},
+                "symbols": {"type": "array", "items": _PATH},
+                "languages": {"type": "array", "items": {"enum": list(QUERY_LANGUAGES)}},
+                "tests": {"enum": list(QUERY_TESTS), "default": "all"},
+                "profile": {"enum": list(QUERY_PROFILES), "default": FLAT_PROFILE},
+                "view": {"enum": list(QUERY_VIEWS), "default": "context"},
+                "max_context_chars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": DEFAULT_QUERY_CONTEXT_CHARS,
+                },
+            },
+            required=["artifact_path", "query"],
+        ),
+        _query_schema(),
+        _query,
+    ),
     "repogpt_export": _spec(
         "repogpt_export",
         "Analyze and atomically publish a native artifact at an explicit destination.",
@@ -296,12 +408,17 @@ def _fits(outcome: OperationResult) -> bool:
     )
 
 
-def _response_limit() -> OperationResult:
+def _response_limit(*, query: bool = False) -> OperationResult:
+    message = (
+        "Response exceeds inline limit; reduce top_k or max_context_chars, or use metadata view."
+        if query
+        else "Response exceeds inline limit; use a summary or file export."
+    )
     return OperationResult(
         {
             "error": {
                 "code": "response_too_large",
-                "message": "Response exceeds inline limit; use a summary or file export.",
+                "message": message,
             }
         },
         is_error=True,
@@ -355,7 +472,7 @@ def create_server() -> Server[Any, Any]:
             spec.output_validator.validate(outcome.payload)
             result = _wire_result(outcome)
             if not _fits(outcome):
-                outcome = _response_limit()
+                outcome = _response_limit(query=request.params.name == "repogpt_query")
                 spec.output_validator.validate(outcome.payload)
                 result = _wire_result(outcome)
         except Exception as exc:

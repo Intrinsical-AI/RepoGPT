@@ -8,11 +8,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from repogpt.application.analyze_repo import AnalyzeRepo
-from repogpt.application.retrieval import compare_profiles
+from repogpt.application.retrieval import (
+    DEFAULT_QUERY_CONTEXT_CHARS,
+    FLAT_PROFILE,
+    compare_profiles,
+    query_documents,
+    validate_query_options,
+)
 from repogpt.domain.analysis import AnalysisResult, AstProjection, CodeUnitsProjection
 from repogpt.domain.errors import (
     ArtifactConsistencyError,
     ArtifactPublicationError,
+    InvalidRequestError,
     InvalidRetrievalArtifactError,
     OutputStreamClosed,
     OutputWriteError,
@@ -171,6 +178,46 @@ class RepositoryOperations:
         try:
             return OperationResult(
                 compare_profiles(load_documents(Path(artifact_path)), query_text=query, top_k=top_k)
+            )
+        except ValueError as exc:
+            raise InvalidRetrievalArtifactError(str(exc)) from exc
+
+    def query(
+        self,
+        artifact_path: str,
+        query: str,
+        top_k: int = 3,
+        paths: list[str] | None = None,
+        unit_types: list[str] | None = None,
+        symbols: list[str] | None = None,
+        languages: list[str] | None = None,
+        tests: str = "all",
+        profile: str = FLAT_PROFILE,
+        view: str = "context",
+        max_context_chars: int = DEFAULT_QUERY_CONTEXT_CHARS,
+    ) -> OperationResult:
+        if not isinstance(artifact_path, str) or not artifact_path.strip():
+            raise InvalidRequestError("artifact_path must be a non-blank string")
+        if not isinstance(query, str):
+            raise InvalidRequestError("query must be a string")
+        options: dict[str, Any] = {
+            "top_k": top_k,
+            "paths": paths,
+            "unit_types": unit_types,
+            "symbols": symbols,
+            "languages": languages,
+            "tests": tests,
+            "profile": profile,
+            "view": view,
+            "max_context_chars": max_context_chars,
+        }
+        try:
+            validate_query_options(**options)
+        except ValueError as exc:
+            raise InvalidRequestError(str(exc)) from exc
+        try:
+            return OperationResult(
+                query_documents(load_documents(Path(artifact_path)), query_text=query, **options)
             )
         except ValueError as exc:
             raise InvalidRetrievalArtifactError(str(exc)) from exc

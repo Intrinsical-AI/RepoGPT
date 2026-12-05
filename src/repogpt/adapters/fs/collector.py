@@ -10,6 +10,7 @@ from repogpt.domain.analysis import AnalysisRequest
 from repogpt.domain.errors import CollectionFailure
 from repogpt.domain.files import CollectedFile, SkippedFile
 from repogpt.ports.collector import CollectorPort
+from repogpt.utils.path_classification import is_test_path
 
 DEFAULT_IGNORES: set[str] = {
     ".git",
@@ -110,7 +111,7 @@ class DefaultCollector(CollectorPort):
             if extension not in enabled_extensions:
                 skip(path, "language_filtered")
                 continue
-            if not request.include_tests and self._is_test_path(path, repo_root):
+            if not request.include_tests and is_test_path(relative_path):
                 skip(path, "tests_excluded")
                 continue
             file_size = info.st_size
@@ -159,15 +160,6 @@ class DefaultCollector(CollectorPort):
         return (
             sorted(candidates, key=lambda path: path.relative_to(repo_root).as_posix()),
             skipped,
-        )
-
-    def _is_test_path(self, path: Path, repo_root: Path) -> bool:
-        rel_parts = path.relative_to(repo_root).parts
-        return (
-            any(part in {"test", "tests"} for part in rel_parts[:-1])
-            or path.name.startswith(("test_", "test-"))
-            or path.name.endswith("_test.py")
-            or path.name == "conftest.py"
         )
 
 

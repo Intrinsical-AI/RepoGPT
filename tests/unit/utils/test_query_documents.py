@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from repogpt.application.retrieval import (
+    DEFAULT_QUERY_CONTEXT_CHARS,
+    FLAT_PROFILE,
+    STRUCTURED_PROFILE,
+    query_documents,
+)
+from repogpt.domain.analysis import AnalysisRequest
+from repogpt.runtime import build_analyze_repo
+
+
+def _document(external_id: str, **overrides: Any) -> dict[str, Any]:
+    path = overrides.get("path", "src/sample.py")
+    return {
+        "external_id": external_id,
+        "container_id": "missing",
+        "scope": "repogpt:demo",
+        "snapshot_id": "snapshot",
+        "source_id": f"repogpt:demo:file:{path}",
+        "path": path,
+        "language": "py",
+        "unit_type": "function",
+        "qualified_name": external_id,
+        "symbol": "needle",
+        "start_line": 1,
+        "end_line": 1,
+        "content": "needle\n",
+        "metadata": {"file": {"sha256": "a" * 64}},
+        **overrides,
+    }
+
+
+def _match_ids(result: dict[str, Any]) -> list[str]:
+    return [match["external_id"] for match in result["matches"]]
+
+
+def _source_contents(result: dict[str, Any]) -> list[str]:
+    context = result["context"]
+    return [
+        context["text"][segment["text_start"] : segment["text_end"]]
+        for segment in context["segments"]
+    ]
+
+
+def test_views_share_selection_and_provenance_without_copying_full_documents(
+    tmp_path: Path,
+) -> None:
+    content = 'class Demo:\n    def method(self):\n        return "needle"\n'
+    (tmp_path / "sample.py").write_text(content, encoding="utf-8")
+    _, projection = build_analyze_repo().run(
+        AnalysisRequest(repo_root=tmp_path, projection="code-units")
+    )
+    documents = projection.json_payload["documents"]
+    original = deepcopy(documents)
+    options: dict[str, Any] = {
+        "query_text": "method",
+        "unit_types": ["method"],
+        "symbols": ["Demo.method"],
+        "languages": ["py"],
+        "profile": STRUCTURED_PROFILE,
+    }
+    context = query_documents(documents, **options)
+    metadata = query_documents(documents, **options, view="metadata")
+    snippets = query_documents(documents, **options, view="snippets")
+
+    assert documents == original
+    assert metadata == {
+        **{key: value for key, value in context.items() if key != "context"},
+        "view": "metadata",
+    }
+    assert snippets == {
+        **metadata,
+        "view": "snippets",
+        "snippets": [
+            {
+                **context["context"]["segments"][0],
+                "text": content,
+            }
+        ],
+    }
+    assert set(context) == {
+        "query_text",
+        "profile",
+        "view",
+        "top_k",
+        "max_context_chars",
+        "seed_count",
+        "expanded_count",
+        "budget_omitted_count",
+        "budget_exhausted",
+        "context_characters",
+        "context_segment_count",
+        "estimated_tokens",
+        "matches",
+        "context",
+    }
+    assert context["max_context_chars"] == DEFAULT_QUERY_CONTEXT_CHARS
+    assert context["seed_count"] == context["expanded_count"] == 1
+    assert context["budget_omitted_count"] == 0
+    assert context["budget_exhausted"] is False
+    assert context["context_characters"] == len(context["context"]["text"])
+    assert context["estimated_tokens"] == (context["context_characters"] + 3) // 4
+    assert context["context_segment_count"] == 1
+    assert _source_contents(context) == [content]
+    method, parent = context["matches"]
+    assert [method["role"], parent["role"]] == ["seed", "container"]
+    assert [method["unit_type"], parent["unit_type"]] == ["method", "class"]
+    assert method["qualified_name"] == "Demo.method"
+    assert method["included"] and parent["included"]
+    segment = context["context"]["segments"][0]
+    for key in ("scope", "snapshot_id", "file_sha256"):
+        assert method[key] == parent[key] == segment[key]
+    assert set(method) == {
+        "external_id",
+        "source_id",
+        "scope",
+        "snapshot_id",
+        "file_sha256",
+        "path",
+        "language",
+        "unit_type",
+        "symbol",
+        "qualified_name",
+        "start_line",
+        "end_line",
+        "role",
+        "included",
+    }
+
+
+def test_filters_combine_before_ranking_and_match_paths_crossing_directories() -> None:
+    documents = [
+        _document("a", path="tests/test_sample.py"),
+        _document("b", path="src/internal/nested/sample.py", symbol="Needle"),
+        _document("c", path="lib/sample.py", unit_type="method", qualified_name="Demo.method"),
+        _document("d", path="src/sample.md", language="md", unit_type="heading"),
+        _document("e", path="src/classes.py", unit_type="class"),
+        _document("f", path="src/other.py", symbol="other"),
+    ]
+    options: dict[str, Any] = {
+        "paths": ["src/*", "lib/*"],
+        "unit_types": ["function", "method"],
+        "symbols": ["Needle", "Demo.method"],
+        "languages": ["py"],
+        "tests": "exclude",
+    }
+    result = query_documents(documents, query_text="needle", top_k=2, **options)
+
+    assert _match_ids(result) == ["b", "c"]
+    assert _match_ids(query_documents(documents, query_text="needle", top_k=1, **options)) == ["b"]
+    assert (
+        _match_ids(query_documents([documents[1]], query_text="needle", symbols=["needle"])) == []
+    )
+    assert query_documents(
+        documents, query_text="needle", paths=[], unit_types=[], symbols=[], languages=[]
+    ) == query_documents(documents, query_text="needle")
+
+
+@pytest.mark.parametrize(
+    ("path", "is_test"),
+    [
+        ("src/test/helper.py", True),
+        ("src/tests/helper.md", True),
+        ("src/test_helper.py", True),
+        ("src/test-helper.py", True),
+        ("src/helper_test.py", True),
+        ("src/conftest.py", True),
+        ("src/helper.py", False),
+        ("src/test.py", False),
+        ("src/TESTS/helper.py", False),
+        ("src/testsuite/helper.py", False),
+    ],
+)
+def test_test_filter_matches_the_collector_convention(path: str, is_test: bool) -> None:
+    if path.endswith(".md"):
+        document = _document("match", path=path, language="md", unit_type="heading")
+    else:
+        document = _document("match", path=path)
+    assert _match_ids(query_documents([document], query_text="needle", tests="all")) == ["match"]
+    assert _match_ids(query_documents([document], query_text="needle", tests="only")) == (
+        ["match"] if is_test else []
+    )
+    assert _match_ids(query_documents([document], query_text="needle", tests="exclude")) == (
+        [] if is_test else ["match"]
+    )
+
+
+def test_budget_counts_rendered_context_including_headers_and_unicode() -> None:
+    document = _document("match", content="needle 👋\r\nlast line", end_line=2, path="src/á.py")
+    result = query_documents([document], query_text="needle")
+    limit = result["context_characters"]
+    assert limit > len(document["content"])
+    assert _source_contents(result) == [document["content"]]
+    assert result["profile"] == FLAT_PROFILE
+    exact = query_documents([document], query_text="needle", max_context_chars=limit)
+    too_small = query_documents([document], query_text="needle", max_context_chars=limit - 1)
+
+    assert exact == {**result, "max_context_chars": limit}
+    assert too_small["matches"] == [{**result["matches"][0], "included": False}]
+    assert too_small["budget_omitted_count"] == 1
+    assert too_small["budget_exhausted"] is True
+    assert too_small["seed_count"] == 0
+    assert too_small["context"] == {"text": "", "segments": []}
+    assert too_small["context_characters"] == 0
+
+
+def test_oversized_seed_is_reported_and_smaller_seed_fits_within_top_k() -> None:
+    oversized = _document("big", content=f"needle {'x' * 1000}\n")
+    small = _document("small", path="a.py", symbol="other", qualified_name="other")
+    later = _document("later", path="b.py", symbol="other", qualified_name="zzz.other")
+    limit = query_documents([small], query_text="needle")["context_characters"]
+    result = query_documents(
+        [later, small, oversized],
+        query_text="needle",
+        max_context_chars=limit,
+        top_k=2,
+    )
+
+    assert _match_ids(result) == ["big", "small"]
+    assert [match["included"] for match in result["matches"]] == [False, True]
+    assert result["seed_count"] == 1
+    assert result["expanded_count"] == 0
+    assert result["budget_omitted_count"] == 1
+    assert result["context_characters"] == limit
+    assert result["budget_exhausted"] is True
+    assert _source_contents(result) == [small["content"]]
+
+
+def test_structured_context_accepts_all_fitting_seeds_before_parent_expansion() -> None:
+    seed = _document(
+        "method",
+        container_id="parent",
+        qualified_name="C.needle",
+        unit_type="method",
+        start_line=2,
+        end_line=2,
+        content="    def needle(): pass\n",
+    )
+    parent = _document(
+        "parent",
+        unit_type="class",
+        symbol="C",
+        end_line=3,
+        content="class C:\n" + seed["content"] + f"    # {'x' * 800}\n",
+    )
+    other = _document("other", path="other.py", symbol="other")
+    docs = [parent, seed, other]
+    options: dict[str, Any] = {
+        "query_text": "needle",
+        "unit_types": ["function", "method"],
+        "top_k": 2,
+    }
+    flat = query_documents(docs, **options)
+    result = query_documents(
+        docs, **options, profile=STRUCTURED_PROFILE, max_context_chars=flat["context_characters"]
+    )
+
+    assert result["context"] == flat["context"]
+    assert _match_ids(result) == ["method", "other", "parent"]
+    assert [match["included"] for match in result["matches"]] == [True, True, False]
+    assert [match["role"] for match in result["matches"]] == ["seed", "seed", "container"]
+    assert result["seed_count"] == 2
+    assert result["expanded_count"] == 0
+    assert result["budget_omitted_count"] == 1
+
+
+def test_shared_parent_and_overlapping_seeds_have_single_context_and_unique_matches() -> None:
+    method_a = _document("a", container_id="parent", unit_type="method", start_line=2, end_line=2)
+    method_b = _document("b", container_id="parent", unit_type="method", start_line=3, end_line=3)
+    parent = _document(
+        "parent",
+        unit_type="class",
+        symbol="C",
+        content="class C:\n" + method_a["content"] + method_b["content"],
+        end_line=3,
+    )
+    documents = [parent, method_a, method_b]
+    options: dict[str, Any] = {"query_text": "needle", "profile": STRUCTURED_PROFILE}
+    result = query_documents(documents, **options, top_k=2)
+
+    assert _match_ids(result) == ["a", "b", "parent"]
+    assert result["seed_count"] == 2
+    assert result["expanded_count"] == 1
+    assert _source_contents(result) == [parent["content"]]
+    assert result["context"]["segments"][0]["external_ids"] == ["a", "b", "parent"]
+    all_seeds = query_documents(documents, **options, top_k=3)
+    assert _match_ids(all_seeds) == ["a", "b", "parent"]
+    assert all_seeds["expanded_count"] == 0
+    assert all_seeds["context"] == result["context"]
+
+
+def test_structured_context_uses_residual_module_ranges_for_budget_and_provenance() -> None:
+    seed = _document(
+        "seed",
+        container_id="module",
+        start_line=2,
+        end_line=3,
+        content="def needle():\r\n    pass\r\n",
+    )
+    module = _document(
+        "module",
+        container_id="module",
+        unit_type="module",
+        symbol="sample",
+        end_line=6,
+        content="# first\r\n# distant 👋",
+        content_ranges=[{"start_line": 1, "end_line": 1}, {"start_line": 6, "end_line": 6}],
+    )
+    args: dict[str, Any] = {
+        "query_text": "needle",
+        "unit_types": ["function"],
+        "profile": STRUCTURED_PROFILE,
+    }
+    result = query_documents([module, seed], **args)
+    assert _source_contents(result) == ["# first\r\n" + seed["content"], "# distant 👋"]
+    assert [(part["start_line"], part["end_line"]) for part in result["context"]["segments"]] == [
+        (1, 3),
+        (6, 6),
+    ]
+    assert (
+        query_documents([module, seed], **args, max_context_chars=result["context_characters"])[
+            "context"
+        ]
+        == result["context"]
+    )
+    too_small = query_documents(
+        [module, seed], **args, max_context_chars=result["context_characters"] - 1
+    )
+    assert too_small["expanded_count"] == 0
+    assert _source_contents(too_small) == [seed["content"]]
+
+
+@pytest.mark.parametrize("field", ["scope", "snapshot_id", "source_id", "path", "file_hash"])
+def test_structured_context_rejects_cross_source_parent_links(field: str) -> None:
+    seed = _document("seed", container_id="parent", unit_type="method")
+    parent = _document("parent", unit_type="class")
+    if field == "file_hash":
+        parent["metadata"]["file"]["sha256"] = "b" * 64
+    else:
+        parent[field] += "-different"
+    with pytest.raises(ValueError, match="different source provenance"):
+        query_documents(
+            [seed, parent],
+            query_text="needle",
+            unit_types=["method"],
+            profile=STRUCTURED_PROFILE,
+        )
+
+
+def test_structured_context_does_not_expand_across_language_filter() -> None:
+    seed = _document("seed", container_id="parent")
+    parent = _document("parent", language="md", unit_type="heading")
+    result = query_documents(
+        [seed, parent], query_text="needle", languages=["py"], profile=STRUCTURED_PROFILE
+    )
+    assert _match_ids(result) == ["seed"]
+    assert result["expanded_count"] == 0
+
+
+def test_zero_budget_zero_top_k_and_no_match_have_distinct_descriptors() -> None:
+    document = _document("seed")
+    zero_budget = query_documents([document], query_text="needle", max_context_chars=0)
+    zero_k = query_documents([document], query_text="needle", top_k=0)
+    unmatched = query_documents([document], query_text="unmatched")
+    assert _match_ids(zero_budget) == ["seed"]
+    assert zero_budget["matches"][0]["included"] is False
+    assert zero_budget["budget_exhausted"] is True
+    for result in (zero_k, unmatched):
+        assert result["matches"] == []
+        assert result["budget_exhausted"] is False
+    for result in (zero_budget, zero_k, unmatched):
+        assert result["seed_count"] == result["expanded_count"] == 0
+        assert result["context"] == {"text": "", "segments": []}
+        assert result["estimated_tokens"] == result["context_segment_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("top_k", True),
+        ("top_k", -1),
+        ("max_context_chars", False),
+        ("max_context_chars", -1),
+        ("max_context_chars", 2.0),
+        ("paths", "src/*"),
+        ("paths", [" "]),
+        ("symbols", [None]),
+        ("unit_types", ["invalid"]),
+        ("languages", ["js"]),
+        ("tests", "no"),
+        ("profile", "invalid"),
+        ("view", "invalid"),
+        ("query_text", None),
+    ],
+)
+def test_invalid_options_rejected_before_ranking(name: str, value: Any) -> None:
+    args = {"query_text": "needle", name: value}
+    with patch("repogpt.application.retrieval.rank_documents") as rank:
+        with pytest.raises(ValueError, match=name):
+            query_documents([_document("seed")], **args)
+        rank.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["language", "unit_type", "symbol", "path", "qualified_name"])
+def test_invalid_document_filter_fields_are_rejected_even_if_excluded(field: str) -> None:
+    document = _document("excluded", path="tests/test_excluded.py")
+    del document[field]
+    with pytest.raises(ValueError, match=field):
+        query_documents([document], query_text="needle", tests="exclude")

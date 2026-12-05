@@ -164,9 +164,17 @@ def installed_files(wheel: Path, expected_version: str) -> dict[str, Any]:
     }
 
 
-def check_base_install() -> None:
+def check_base_install() -> dict[str, Any]:
     assert importlib.util.find_spec("mcp") is None
     run_cli("--help")
+    repo = Path.cwd() / "fixture"
+    repo.mkdir()
+    (repo / "sample.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    artifact = Path.cwd() / "code-units.json"
+    run_cli("export", str(repo), "--projection", "code-units", "--output", str(artifact))
+    query = json.loads(run_cli("query", str(artifact), "helper", "--symbol", "helper"))
+    assert query["seed_count"] == 1 and "def helper():" in query["context"]["text"]
+    assert query["context_characters"] <= query["max_context_chars"]
     result = subprocess.run(
         [*launcher_command("repogpt", Path.cwd() / "mcp-base-guard.json"), "mcp"],
         capture_output=True,
@@ -174,6 +182,12 @@ def check_base_install() -> None:
     )
     assert result.returncode == 2 and b"repogpt[mcp]" in result.stderr
     assert not result.stdout and b"Traceback" not in result.stderr
+    return {
+        "query": {
+            "seed_count": query["seed_count"],
+            "context_characters": query["context_characters"],
+        }
+    }
 
 
 async def check_native_interfaces(work: Path) -> dict[str, Any]:
@@ -190,6 +204,7 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
         encoding="utf-8",
     )
     (repo / "README.md").write_text("# Demo\n\nA helper example.\n", encoding="utf-8")
+    (repo / "test_sample.py").write_text("def helper():\n    return 0\n", encoding="utf-8")
     before = {path.name: digest(path.read_bytes()) for path in repo.iterdir()}
     params = StdioServerParameters(
         command=sys.executable,
@@ -205,7 +220,12 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
             assert initialized.serverInfo.name == "repogpt"
             await session.send_ping()
             tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-            assert set(tools) == {"repogpt_analyze", "repogpt_export", "repogpt_compare_profiles"}
+            assert set(tools) == {
+                "repogpt_analyze",
+                "repogpt_export",
+                "repogpt_compare_profiles",
+                "repogpt_query",
+            }
             for name, tool in tools.items():
                 assert tool.annotations is not None and tool.outputSchema is not None
                 assert tool.annotations.readOnlyHint == (name != "repogpt_export")
@@ -275,6 +295,67 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
                 ),
             )
             assert comparison
+            artifact = work / "code-units.json"
+            artifact_before = digest(artifact.read_bytes())
+            query_receipt: dict[str, Any] = {}
+            for view in ("metadata", "snippets", "context"):
+                query_arguments = {
+                    "artifact_path": str(artifact),
+                    "query": "helper",
+                    "paths": ["*.py"],
+                    "unit_types": ["method"],
+                    "symbols": ["helper"],
+                    "languages": ["py"],
+                    "tests": "exclude",
+                    "profile": "structured_rag_v3",
+                    "view": view,
+                    "max_context_chars": 12000,
+                }
+                query = payload(
+                    "repogpt_query", await session.call_tool("repogpt_query", query_arguments)
+                )
+                cli_query = json.loads(
+                    run_cli(
+                        "query",
+                        str(artifact),
+                        "helper",
+                        "--path",
+                        "*.py",
+                        "--unit-type",
+                        "method",
+                        "--symbol",
+                        "helper",
+                        "--language",
+                        "py",
+                        "--tests",
+                        "exclude",
+                        "--profile",
+                        "structured_rag_v3",
+                        "--view",
+                        view,
+                        "--max-context-chars",
+                        "12000",
+                    )
+                )
+                assert query == cli_query
+                assert query["seed_count"] == query["expanded_count"] == 1
+                assert all(match["path"] == "sample.py" for match in query["matches"])
+                assert query["context_characters"] <= 12000
+                query_receipt[view] = {
+                    "cli_parity": True,
+                    "context_characters": query["context_characters"],
+                    "seed_count": query["seed_count"],
+                    "expanded_count": query["expanded_count"],
+                }
+            bounded = payload(
+                "repogpt_query",
+                await session.call_tool(
+                    "repogpt_query", {**query_arguments, "view": "context", "max_context_chars": 0}
+                ),
+            )
+            assert bounded["context"] == {"text": "", "segments": []}
+            assert bounded["budget_exhausted"] and bounded["budget_omitted_count"] == 1
+            assert digest(artifact.read_bytes()) == artifact_before
             state_before = {
                 path.relative_to(work).as_posix(): digest(path.read_bytes())
                 for path in work.rglob("*")
@@ -302,6 +383,11 @@ async def check_native_interfaces(work: Path) -> dict[str, Any]:
     assert before == {path.name: digest(path.read_bytes()) for path in repo.iterdir()}
     return {
         "publication_receipts": receipts,
+        "query": {
+            "views": query_receipt,
+            "zero_budget": True,
+            "artifact_unchanged": True,
+        },
         "refused_publication": {
             "error_code": -32602,
             "state_unchanged": True,
@@ -328,7 +414,7 @@ def main() -> None:
         "declared_optional_extra": "mcp",
     }
     if arguments.base:
-        check_base_install()
+        receipt.update(check_base_install())
     else:
         import anyio
 

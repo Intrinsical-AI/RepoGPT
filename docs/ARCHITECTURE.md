@@ -68,7 +68,7 @@ extra. Its internal protocol target is `2025-11-25`; the SDK owns framing,
 negotiation, initialization, ping and notification handling. Ordinary library
 and CLI imports do not require or initialize MCP.
 
-The server exposes `repogpt_analyze` and `repogpt_compare_profiles` as read-only
+The server exposes `repogpt_analyze`, `repogpt_query` and `repogpt_compare_profiles` as read-only
 operations and `repogpt_export` as explicit file publication. The CLI and MCP
 share the transport-independent `RepositoryOperations` application facade, which composes `AnalyzeRepo` and `ArtifactWriter`. Destination
 validation lives beside the writer. The old combined emit tools are removed.
@@ -240,7 +240,25 @@ Each rendered interval has a JSON provenance header and exact source content. Se
 
 Callers feed `bundle["context"]["text"]` to their own prompt builder. These helpers do not change exported content, raw retrieval items, or downstream RAG prompt construction.
 
-### 6.4 Comparison scope
+### 6.4 Bounded retrieval
+
+`RepositoryOperations.query` serves both the CLI and MCP using
+`query_documents` over the shared code-units loader. The application ranks
+seeds after applying path, unit type, symbol, language and test classifiers.
+The test classifier is shared with collection. Explicit structured queries
+consider one immediate container of each included seed, within the same
+source provenance and matching path, language and test filters.
+
+The operation considers the top-ranked seed candidates before expansion and
+admits a complete unit only when the canonical assembled context fits the
+character limit. It retains selection metadata for omitted candidates, so a
+caller can narrow the query. The existing assembler performs physical-line
+deduplication and generates provenance before the limit is tested. Metadata,
+snippet and context views share the selection; snippets use the same source
+segments and context offsets. Transport-specific response limits remain in
+the MCP interface.
+
+### 6.5 Comparison scope
 
 The benchmark path compares profile behavior on:
 
