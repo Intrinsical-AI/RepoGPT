@@ -21,6 +21,7 @@ QUERY_LANGUAGES = ("py", "md")
 QUERY_TESTS = ("all", "only", "exclude")
 DEFAULT_QUERY_CONTEXT_CHARS = 12_000
 SourceKey = tuple[str, str, str, str, str]
+QueryLexeme = tuple[str, set[str]]
 _QUERY_LEXEME = re.compile(r"\w+")
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_BOUNDARY = re.compile(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)")
@@ -98,6 +99,28 @@ def _query_tokens(text: str) -> set[str]:
                 if not folded.isalpha() and not folded.isdecimal():
                     tokens.update(_DIGIT_BOUNDARY.split(folded))
     return tokens
+
+
+def _query_lexemes(text: str) -> list[QueryLexeme]:
+    """Group generated aliases under their original normalized query lexemes."""
+    groups: dict[str, set[str]] = {}
+    for lexeme in set(_QUERY_LEXEME.findall(text)):
+        full = lexeme.casefold()
+        groups.setdefault(full, set()).update(_query_tokens(lexeme) - {full})
+    return sorted(groups.items())
+
+
+def _lexeme_quality(lexeme: QueryLexeme, vocabulary: set[str]) -> float:
+    full, aliases = lexeme
+    if full in vocabulary:
+        return 1.0
+    if not aliases:
+        return 0.0
+    hits = aliases & vocabulary
+    # A shared number alone is not evidence for a compound identifier.
+    if not any(not alias.isnumeric() for alias in hits):
+        return 0.0
+    return len(hits) / (1 + len(aliases))
 
 
 def _retrievable(document: dict[str, Any]) -> bool:
@@ -326,32 +349,35 @@ def rank_documents(documents: list[dict[str, Any]], query_text: str) -> list[dic
 
 
 def _rank_query_documents(
-    documents: list[dict[str, Any]], query_text: str, query_tokens: set[str]
+    documents: list[dict[str, Any]], query_text: str, query_lexemes: list[QueryLexeme]
 ) -> list[dict[str, Any]]:
     """Rank validated query candidates without changing historical profile helpers."""
     query_symbol = query_text.strip().casefold()
-    if not query_tokens:
+    if not query_lexemes:
         return []
 
     def score(document: dict[str, Any]) -> tuple[bool, float]:
         symbol = document["symbol"] or ""
         qualified_name = document["qualified_name"]
         exact = query_symbol in (symbol.casefold(), qualified_name.casefold())
-        remaining = set(query_tokens)
-        points = 0.0
-        # A term earns credit only in its strongest field, not repeatedly across fields.
-        for field_text, weight in ((symbol, 8), (qualified_name, 4), (document["path"], 2)):
-            if not remaining:
+        points = [0.0] * len(query_lexemes)
+        # Each original query lexeme earns credit only for its best weighted field.
+        for field_text, weight in (
+            (symbol, 8.0),
+            (qualified_name, 4.0),
+            (document["path"], 2.0),
+            (document["content"], 1.0),
+        ):
+            if all(point >= weight for point in points):
                 break
-            hits = remaining & _query_tokens(field_text)
-            points += len(hits) * weight
-            remaining -= hits
-        if remaining:
-            body = _query_tokens(document["content"])
-            # Broad bodies have more opportunities for incidental overlap.
-            body_factor = 1 + math.log2(max(1.0, len(body) / 64))
-            points += len(remaining & body) / body_factor
-        return exact, points
+            vocabulary = _query_tokens(field_text)
+            if weight == 1.0:
+                # Broad bodies have more opportunities for incidental overlap.
+                weight /= 1 + math.log2(max(1.0, len(vocabulary) / 64))
+            for index, lexeme in enumerate(query_lexemes):
+                if points[index] < weight:
+                    points[index] = max(points[index], weight * _lexeme_quality(lexeme, vocabulary))
+        return exact, sum(points)
 
     scored = [(score(document), document) for document in documents if _retrievable(document)]
     return [
@@ -610,11 +636,12 @@ class _FragmentSelection:
         return False
 
 
-def _fragment_selection(unit: _QueryUnit, query_tokens: set[str]) -> _FragmentSelection:
+def _fragment_selection(unit: _QueryUnit, query_lexemes: list[QueryLexeme]) -> _FragmentSelection:
     nonblank = [number for number, text in unit.lines.items() if text.strip()]
     scores = []
     for number in nonblank:
-        overlap = len(query_tokens & _query_tokens(unit.lines[number]))
+        vocabulary = _query_tokens(unit.lines[number])
+        overlap = sum(_lexeme_quality(lexeme, vocabulary) for lexeme in query_lexemes)
         if overlap:
             scores.append((-overlap, number))
     hits = deque(number for _, number in sorted(scores))
@@ -622,7 +649,7 @@ def _fragment_selection(unit: _QueryUnit, query_tokens: set[str]) -> _FragmentSe
 
 
 def _select_fragments(
-    context: _BoundedContext, units: list[_QueryUnit], query_tokens: set[str]
+    context: _BoundedContext, units: list[_QueryUnit], query_lexemes: list[QueryLexeme]
 ) -> None:
     # Validate the complete attempted source evidence, including lines outside the budget.
     _validate_context_sources(context.sources.values())
@@ -630,7 +657,7 @@ def _select_fragments(
         return
 
     reclaimed_before = context.reclaimed_characters
-    fragments = [_fragment_selection(unit, query_tokens) for unit in units]
+    fragments = [_fragment_selection(unit, query_lexemes) for unit in units]
     # Give each candidate one feasible anchor before spending budget on further lexical hits.
     # Nonmatching anchors are only relevant to candidates matched via metadata.
     for fragment in fragments:
@@ -651,7 +678,7 @@ def _select_fragments(
     if context.reclaimed_characters > reclaimed_before:
         for unit in units:
             if not context.covered(unit):
-                fragment = _fragment_selection(unit, query_tokens)
+                fragment = _fragment_selection(unit, query_lexemes)
                 if not fragment.advance(context, fragment.hits):
                     fragment.advance(context, fragment.fallback)
 
@@ -729,11 +756,11 @@ def query_documents(
         and (not unit_types or document["unit_type"] in unit_types)
         and (not symbols or document["symbol"] in symbols or document["qualified_name"] in symbols)
     ]
-    query_tokens = _query_tokens(query_text)
-    seeds = _rank_query_documents(candidates, query_text, query_tokens)[:top_k]
+    query_lexemes = _query_lexemes(query_text)
+    seeds = _rank_query_documents(candidates, query_text, query_lexemes)[:top_k]
     selection = _BoundedContext(max_context_chars)
     seed_units = [selection.register(seed, "seed") for seed in seeds]
-    _select_fragments(selection, seed_units, query_tokens)
+    _select_fragments(selection, seed_units, query_lexemes)
     container_units: list[_QueryUnit] = []
     if profile == STRUCTURED_PROFILE:
         seen = {seed["external_id"] for seed in seeds}
@@ -751,7 +778,7 @@ def query_documents(
                 continue
             seen.add(container_id)
             container_units.append(selection.register(container, "container"))
-        _select_fragments(selection, container_units, query_tokens)
+        _select_fragments(selection, container_units, query_lexemes)
 
     units = [*seed_units, *container_units]
     matches = [_query_match(unit, selection.covered(unit)) for unit in units]

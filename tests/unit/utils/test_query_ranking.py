@@ -64,6 +64,40 @@ def test_acronym_digit_compound_is_kept_beyond_component_matches() -> None:
     assert _ids([components, compound], "BM25") == ["z", "a"]
 
 
+def test_compound_aliases_do_not_outweigh_independent_query_words() -> None:
+    partial = _document("a", symbol="apply_delta", qualified_name="same")
+    independent = _document("z", symbol="rollback_persistence", qualified_name="same")
+    query = "apply_delta_atomic rollback persistence"
+    assert _ids([partial, independent], query) == ["z", "a"]
+
+
+def test_full_identifier_is_preferred_inside_multiword_queries() -> None:
+    split = _document("a", symbol="applyDeltaAtomic", qualified_name="same", content="save\n")
+    exact = _document("z", symbol="apply_delta_atomic", qualified_name="same", content="save\n")
+    assert _ids([split, exact], "apply_delta_atomic save") == ["z", "a"]
+    # Natural-language query words still match either naming convention equivalently.
+    assert _ids([split, exact], "apply delta atomic save") == ["a", "z"]
+
+
+def test_numeric_only_compound_alias_is_not_a_match() -> None:
+    unrelated = _document("a", symbol="Version2", qualified_name="same")
+    exact = _document("z", symbol="HTTPClient2", qualified_name="same")
+    assert _ids([unrelated, exact], "HTTPClient2 retry") == ["z"]
+    # A number explicitly requested as an independent lexeme remains searchable.
+    assert _ids([unrelated, exact], "2") == ["a", "z"]
+
+
+def test_better_weighted_field_can_supersede_partial_symbol_hit() -> None:
+    partial = _document("a", symbol="index", qualified_name="Other", content="phase\n")
+    qualified = _document(
+        "z",
+        symbol="index",
+        qualified_name="Owner.open_existing_index",
+        content="phase\n",
+    )
+    assert _ids([partial, qualified], "open_existing_index phase") == ["z", "a"]
+
+
 def test_exact_qualified_name_outranks_competing_symbol_components() -> None:
     exact = _document("exact", symbol="parse", qualified_name="Compiler.parse")
     competing = _document("other", symbol="compiler_parse", qualified_name="a")
@@ -154,6 +188,25 @@ def test_identifier_components_select_deep_fragment_instead_of_prefix() -> None:
     )
     assert result["context"] == exact["context"]
     assert result["matches"][0]["included_ranges"] == [{"start_line": 101, "end_line": 101}]
+    assert result["matches"][0]["partial"]
+
+
+def test_fragment_anchors_count_original_query_lexemes_not_generated_aliases() -> None:
+    target_line = "rollback persistence\n"
+    document = _document(
+        "candidate",
+        symbol="other",
+        content="apply_delta_atomic\n" + target_line,
+        end_line=2,
+    )
+    anchor = {**document, "start_line": 2, "content": target_line}
+    query = "apply_delta_atomic rollback persistence"
+    exact = query_documents([anchor], query_text=query)
+    result = query_documents(
+        [document], query_text=query, max_context_chars=exact["context_characters"]
+    )
+    assert result["context"] == exact["context"]
+    assert result["matches"][0]["included_ranges"] == [{"start_line": 2, "end_line": 2}]
     assert result["matches"][0]["partial"]
 
 
